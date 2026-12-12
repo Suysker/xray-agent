@@ -56,8 +56,6 @@ xray_agent_detect_system() {
             release="ubuntu"
             installType='apt -y install'
             upgrade="apt update"
-            updateReleaseInfoChange='apt-get --allow-releaseinfo-change update'
-            removeType='apt -y autoremove'
             case "${os_version}" in
                 16.*) release= ;;
             esac
@@ -66,15 +64,12 @@ xray_agent_detect_system() {
             release="debian"
             installType='apt -y install'
             upgrade="apt update"
-            updateReleaseInfoChange='apt-get --allow-releaseinfo-change update'
-            removeType='apt -y autoremove'
             ;;
         *" centos "* | *" rhel "* | *" fedora "* | *" rocky "* | *" almalinux "*)
             mkdir -p /etc/yum.repos.d
             release="centos"
             installType='yum -y install'
-            removeType='yum -y remove'
-            upgrade="yum update -y --skip-broken"
+            upgrade="yum -y makecache"
             if [[ -f "/etc/centos-release" ]] && command -v rpm >/dev/null 2>&1; then
                 centosVersion=$(rpm -q centos-release | awk -F "[-]" '{print $3}' | awk -F "[.]" '{print $1}')
                 if [[ -z "${centosVersion}" ]] && grep </etc/centos-release -q -i "release 8"; then
@@ -88,39 +83,25 @@ xray_agent_detect_system() {
     esac
 }
 
-xray_agent_default_interface_for_family() {
-    local family="$1"
-    local probe_target route_interface
-    command -v ip >/dev/null 2>&1 || return 0
-    if [[ "${family}" == "4" ]]; then
-        probe_target="1.1.1.1"
-    else
-        probe_target="2606:4700:4700::1111"
-    fi
-    route_interface="$(ip -"${family}" route get "${probe_target}" 2>/dev/null | awk '
-        {
-            for (i = 1; i <= NF; i++) {
-                if ($i == "dev") {
-                    print $(i + 1)
-                    exit
-                }
-            }
-        }
-    ')"
-    if [[ -n "${route_interface}" ]]; then
-        printf '%s\n' "${route_interface}"
-        return 0
-    fi
-    ip -"${family}" route show default 2>/dev/null | awk '
-        {
-            for (i = 1; i <= NF; i++) {
-                if ($i == "dev") {
-                    print $(i + 1)
-                    exit
-                }
-            }
-        }
+xray_agent_route_interface() {
+    ip "$@" 2>/dev/null | awk '
+        { for (field = 1; field < NF; field++) if ($field == "dev") { print $(field + 1); exit } }
     '
+}
+
+xray_agent_default_interface_for_family() {
+    local family="$1" probe_target route_interface
+    command -v ip >/dev/null 2>&1 || return 0
+    if [[ "$family" == 4 ]]; then
+        probe_target=1.1.1.1
+    else
+        probe_target=2606:4700:4700::1111
+    fi
+    if route_interface="$(xray_agent_route_interface "-$family" route get "$probe_target")" && [[ -n "$route_interface" ]]; then
+        printf '%s\n' "$route_interface"
+    else
+        xray_agent_route_interface "-$family" route show default
+    fi
 }
 
 xray_agent_bool_from_match() {
@@ -441,19 +422,9 @@ xray_agent_internal_loopback_host() {
     fi
 }
 
-xray_agent_internal_loopback_authority() {
-    local host
-    host="$(xray_agent_internal_loopback_host)"
-    if [[ "${host}" == *:* ]]; then
-        printf '[%s]\n' "${host}"
-    else
-        printf '%s\n' "${host}"
-    fi
-}
-
 xray_agent_loopback_endpoint() {
     local port="$1"
-    printf '%s:%s\n' "$(xray_agent_internal_loopback_authority)" "${port}"
+    printf '%s:%s\n' "$(xray_agent_uri_authority_host "$(xray_agent_internal_loopback_host)")" "${port}"
 }
 
 xray_agent_public_listen_address() {
@@ -476,19 +447,6 @@ xray_agent_nginx_stream_listen_directives() {
     fi
 }
 
-xray_agent_adguard_nameserver() {
-    xray_agent_detect_network_capabilities
-    if [[ "${routeIPv4}" != "true" && "${loopbackIPv6}" == "true" ]]; then
-        printf '::1\n'
-    elif [[ "${loopbackIPv4}" == "true" ]]; then
-        printf '127.0.0.1\n'
-    elif [[ "${loopbackIPv6}" == "true" ]]; then
-        printf '::1\n'
-    else
-        printf '127.0.0.1\n'
-    fi
-}
-
 xray_agent_fallback_public_dns() {
     xray_agent_detect_network_capabilities
     if [[ "${routeIPv4}" != "true" && "${routeIPv6}" == "true" ]]; then
@@ -502,8 +460,12 @@ xray_agent_export_xray_network_template_vars() {
     export XRAY_PUBLIC_LISTEN_ADDRESS
     export XRAY_INTERNAL_LISTEN_ADDRESS
     export XRAY_INTERNAL_TARGET_ADDRESS
-    XRAY_PUBLIC_LISTEN_ADDRESS="$(xray_agent_public_listen_address)"
     XRAY_INTERNAL_LISTEN_ADDRESS="$(xray_agent_internal_loopback_host)"
+    if [[ "${1:-false}" == true || "${2:-n}" == y ]]; then
+        XRAY_PUBLIC_LISTEN_ADDRESS="${XRAY_INTERNAL_LISTEN_ADDRESS}"
+    else
+        XRAY_PUBLIC_LISTEN_ADDRESS="$(xray_agent_public_listen_address)"
+    fi
     XRAY_INTERNAL_TARGET_ADDRESS="${XRAY_INTERNAL_LISTEN_ADDRESS}"
 }
 
@@ -518,8 +480,8 @@ xray_agent_detect_network_capabilities() {
         return 0
     fi
 
-    defaultIPv4Interface="$(xray_agent_default_interface_for_family 4 | head -1)"
-    defaultIPv6Interface="$(xray_agent_default_interface_for_family 6 | head -1)"
+    defaultIPv4Interface="$(xray_agent_default_interface_for_family 4)"
+    defaultIPv6Interface="$(xray_agent_default_interface_for_family 6)"
     publicIPv4CSV="$(xray_agent_public_ips_for_family 4 | xray_agent_csv_from_lines)"
     publicIPv6CSV="$(xray_agent_public_ips_for_family 6 | xray_agent_csv_from_lines)"
     loopbackIPv4Address="$(xray_agent_loopback_address_for_family 4 | head -1)"
@@ -624,12 +586,6 @@ xray_agent_detect_network_capabilities() {
     networkDetected=true
 }
 
-xray_agent_public_ip_candidates() {
-    xray_agent_detect_network_capabilities
-    xray_agent_csv_to_lines "${publicIPv4CSV}"
-    xray_agent_csv_to_lines "${publicIPv6CSV}"
-}
-
 xray_agent_reality_public_address_candidates() {
     xray_agent_detect_network_capabilities
     if [[ "${warpDefaultIPv4}" != "true" ]]; then
@@ -727,9 +683,4 @@ xray_agent_network_summary() {
     else
         echoContent yellow "WARP接口: 未检测到可用接口"
     fi
-}
-
-xray_agent_has_ipv6() {
-    xray_agent_detect_network_capabilities
-    [[ "${routeIPv6}" == "true" ]]
 }

@@ -404,7 +404,7 @@ flowchart TD
 
 - `docs/network-egress-current-state.md`
 - `docs/network-egress-design.md`
-- `docs/network-routing.md`
+- `docs/reference/REF-004-network-routing.md`
 - `lessons.md`
 
 验收：Markdown 链接可解析，文档不含真实 VPS 凭据，`git diff --check` 通过。

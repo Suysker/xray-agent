@@ -4,14 +4,61 @@ if [[ -z "${XRAY_AGENT_PROJECT_ROOT:-}" ]]; then
     XRAY_AGENT_PROJECT_ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
+xray_agent_nginx_write_site() (
+    local name="$1" content digest candidate
+    set -o pipefail
+    content="$(xray_agent_render_template_stdout "$XRAY_AGENT_TEMPLATE_DIR/nginx/$name.tpl")" || return 1
+    digest="$(printf '%s\n' "$content" | sha256sum)" || return 1
+    xray_agent_nginx_check_targets || return 1
+    candidate="$(mktemp "${nginxConfigPath}.site.XXXXXX")" || return 1
+    trap 'rm -f -- "$candidate"' EXIT
+    printf '# xray-agent %s %s\n%s\n' "$name" "${digest%% *}" "$content" >"$candidate" || return 1
+    mv -fT -- "$candidate" "${nginxConfigPath}$name"
+)
+
 xray_agent_render_nginx_alone_conf() {
-    local profile_name="$1"
-    local upstream_url="${2:-https://huggingface.co}"
+    local mode="$1" tls_file
+    tls_file="$(xray_agent_tls_inbound_file)"
+    local upstream_url="https://huggingface.co"
     local host_header tls_name
-    upstream_url="$(xray_agent_nginx_active_upstream_url "${upstream_url}")"
+    upstream_url="$(xray_agent_nginx_active_upstream_url "${upstream_url}")" || return 1
     host_header="$(xray_agent_nginx_active_host_header "${upstream_url}")"
     tls_name="$(xray_agent_nginx_active_tls_name "${upstream_url}" "${host_header}")"
-    export NGINX_HTTP_PORT="$(xray_agent_loopback_endpoint 31300) http2 so_keepalive=on"
+    if ! xray_agent_cert_domain_valid "$domain" || ! xray_agent_validate_path_segment "$path" ||
+        ! xray_agent_nginx_validate_upstream_url "$upstream_url" ||
+        { [[ "$host_header" != '$proxy_host' ]] && ! xray_agent_nginx_validate_host_header "$host_header"; }; then
+        echoContent red " ---> Nginx 域名、路径或回落站点配置无效。" >&2
+        return 1
+    fi
+    export NGINX_HTTPS_VERIFY=""
+    if [[ "$upstream_url" == https://* ]]; then
+        local bundle
+        for bundle in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+            [[ "$bundle" == /* && -s "$bundle" && -f "$bundle" ]] && break
+        done
+        if [[ ! -f "$bundle" || ! -s "$bundle" || ! "$bundle" =~ ^/[a-zA-Z0-9_./+-]+$ ]]; then
+            echoContent red " ---> HTTPS 回落需要可读取的系统 CA 证书包，请检查 ca-certificates。" >&2
+            return 1
+        fi
+        NGINX_HTTPS_VERIFY="proxy_ssl_trusted_certificate $bundle;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 4;"
+    fi
+    local nginx_version
+    nginx_version="$(nginx -v 2>&1)" || return 1
+    export NGINX_HTTP_PORT="$(xray_agent_loopback_endpoint 31300) so_keepalive=on"
+    export NGINX_HTTP2_DIRECTIVE=
+    if [[ "${nginx_version}" =~ /([0-9]+\.[0-9]+\.[0-9]+) ]] && xray_agent_version_ge "${BASH_REMATCH[1]}" 1.25.1; then
+        NGINX_HTTP2_DIRECTIVE="http2 on;"
+    else
+        NGINX_HTTP_PORT+=" http2"
+    fi
+    if [[ "${mode}" == install ]] || {
+        [[ -f "${tls_file}" ]] && jq -e 'any(.inbounds[0].settings.fallbacks[]?;
+            (.dest | tostring | endswith(":31300")) and .xver == 1)' "${tls_file}" >/dev/null
+    }; then
+        NGINX_HTTP_PORT+=" proxy_protocol"
+    fi
     export NGINX_XHTTP_GRPC_TARGET="$(xray_agent_loopback_endpoint 31305)"
     export SERVER_NAME="${domain}"
     export UPSTREAM_URL="${upstream_url}"
@@ -25,7 +72,7 @@ xray_agent_render_nginx_alone_conf() {
     export NGINX_PROXY_CONNECT_TIMEOUT="10s"
     export NGINX_PROXY_TIMEOUT="60s"
     export XRAY_DOLLAR='$'
-    xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/nginx/alone.conf.tpl" "${nginxConfigPath}alone.conf"
+    xray_agent_nginx_write_site alone.conf
 }
 
 xray_agent_nginx_capability_summary() {
@@ -43,244 +90,271 @@ xray_agent_nginx_capability_summary() {
     fi
 }
 
-xray_agent_nginx_backup_dir() {
-    printf '%s\n' "${XRAY_AGENT_NGINX_BACKUP_DIR:-/etc/xray-agent}"
-}
-
-backupNginxConfig() {
-    local action="$1"
-    local backup_dir
-    backup_dir="$(xray_agent_nginx_backup_dir)"
-    if [[ "${action}" == "backup" ]]; then
-        mkdir -p "${backup_dir}"
-        rm -f "${backup_dir}/alone_backup.conf" "${backup_dir}/alone_backup.stream"
-        rm -f "${backup_dir}/alone_backup.conf.missing" "${backup_dir}/alone_backup.stream.missing"
-        if [[ -f "${nginxConfigPath}alone.conf" ]]; then
-            cp "${nginxConfigPath}alone.conf" "${backup_dir}/alone_backup.conf"
-        else
-            : >"${backup_dir}/alone_backup.conf.missing"
-        fi
-        if [[ -f "${nginxConfigPath}alone.stream" ]]; then
-            cp "${nginxConfigPath}alone.stream" "${backup_dir}/alone_backup.stream"
-        else
-            : >"${backup_dir}/alone_backup.stream.missing"
-        fi
-    fi
-    if [[ "${action}" == "restoreBackup" ]]; then
-        if [[ -f "${backup_dir}/alone_backup.conf" ]]; then
-            cp "${backup_dir}/alone_backup.conf" "${nginxConfigPath}alone.conf"
-            rm -f "${backup_dir}/alone_backup.conf"
-        elif [[ -f "${backup_dir}/alone_backup.conf.missing" ]]; then
-            rm -f "${nginxConfigPath}alone.conf" "${backup_dir}/alone_backup.conf.missing"
-        fi
-        if [[ -f "${backup_dir}/alone_backup.stream" ]]; then
-            cp "${backup_dir}/alone_backup.stream" "${nginxConfigPath}alone.stream"
-            rm -f "${backup_dir}/alone_backup.stream"
-        elif [[ -f "${backup_dir}/alone_backup.stream.missing" ]]; then
-            rm -f "${nginxConfigPath}alone.stream" "${backup_dir}/alone_backup.stream.missing"
-        fi
-    fi
-    if [[ "${action}" == "cleanupBackup" ]]; then
-        rm -f \
-            "${backup_dir}/alone_backup.conf" \
-            "${backup_dir}/alone_backup.stream" \
-            "${backup_dir}/alone_backup.conf.missing" \
-            "${backup_dir}/alone_backup.stream.missing"
-    fi
-}
-
-xray_agent_nginx_test_config() {
-    if command -v nginx >/dev/null 2>&1; then
-        nginx -t >/tmp/xray-agent-nginx-test.log 2>&1
-    else
-        return 0
-    fi
-}
-
-xray_agent_nginx_print_test_failure() {
-    local headline="${1:- ---> nginx -t 失败。}"
-    local log_file="/tmp/xray-agent-nginx-test.log"
-    local module_path
-
-    echoContent red "${headline}"
-    if [[ ! -f "${log_file}" ]]; then
-        return 0
-    fi
-
-    if grep -Eq 'module ".*" version [0-9]+ instead of [0-9]+' "${log_file}"; then
-        module_path="$(awk -F '"' '/module ".*" version [0-9]+ instead of [0-9]+/ {print $2; exit}' "${log_file}")"
-        echoContent red " ---> 检测到 Nginx 动态模块版本不匹配。"
-        [[ -n "${module_path}" ]] && echoContent yellow " ---> 不匹配模块: ${module_path}"
-        echoContent yellow " ---> 通常是 Nginx 升级后仍加载旧版本 module.so；请移除对应 load_module 或重装与当前 nginx 版本匹配的模块后重试。"
-    else
-        echoContent yellow " ---> 请检查 Nginx 是否支持 http_v2/grpc/stream/ssl_preread，以及是否存在第三方配置冲突。"
-    fi
-
-    tail -n 20 "${log_file}"
-}
-
-xray_agent_nginx_create_reverse_proxy_backup() {
-    local backup_dir proxy_file
-    backup_dir="$(mktemp -d)"
-    proxy_file="$(xray_agent_nginx_reverse_proxy_file)"
-    if [[ -f "${proxy_file}" ]]; then
-        cp "${proxy_file}" "${backup_dir}/reverse_proxies.custom.json"
-    else
-        : >"${backup_dir}/reverse_proxies.custom.json.missing"
-    fi
-    printf '%s\n' "${backup_dir}"
-}
-
-xray_agent_nginx_restore_reverse_proxy_backup() {
-    local backup_dir="$1"
-    local proxy_file proxy_dir
-    [[ -n "${backup_dir}" && -d "${backup_dir}" ]] || return 0
-    proxy_file="$(xray_agent_nginx_reverse_proxy_file)"
-    proxy_dir="$(dirname "${proxy_file}")"
-    if [[ -f "${backup_dir}/reverse_proxies.custom.json" ]]; then
-        mkdir -p "${proxy_dir}"
-        cp "${backup_dir}/reverse_proxies.custom.json" "${proxy_file}"
-    elif [[ -f "${backup_dir}/reverse_proxies.custom.json.missing" ]]; then
-        rm -f "${proxy_file}"
-    fi
-}
-
-xray_agent_nginx_cleanup_reverse_proxy_backup() {
-    local backup_dir="$1"
-    [[ -n "${backup_dir}" ]] || return 0
-    rm -rf "${backup_dir}"
-}
-
-xray_agent_nginx_apply_with_rollback() {
-    local render_stream="${1:-auto}"
-    local accept_proxy_protocol="false"
-    local json_backup_dir json_backup_owned="false"
-    if [[ -n "${XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR:-}" ]]; then
-        json_backup_dir="${XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR}"
-    else
-        json_backup_dir="$(xray_agent_nginx_create_reverse_proxy_backup)"
-        json_backup_owned="true"
-    fi
-    backupNginxConfig backup
-    xray_agent_render_nginx_alone_conf "Vision" "https://huggingface.co"
-    if [[ "${render_stream}" == "y" || ( "${render_stream}" == "auto" && -f "${nginxConfigPath}alone.stream" ) ]]; then
-        xray_agent_render_nginx_stream_conf "y"
-        accept_proxy_protocol="$(xray_agent_nginx_resolved_proxy_protocol_bool)"
-    fi
-    if ! xray_agent_nginx_test_config; then
-        xray_agent_nginx_print_test_failure " ---> nginx -t 失败，已回滚。"
-        backupNginxConfig restoreBackup
-        xray_agent_nginx_restore_reverse_proxy_backup "${json_backup_dir}"
-        [[ "${json_backup_owned}" == "true" ]] && xray_agent_nginx_cleanup_reverse_proxy_backup "${json_backup_dir}"
+xray_agent_nginx_test_config() (
+    local config markers
+    set -o pipefail
+    if ! command -v nginx >/dev/null 2>&1; then
+        [[ ! -e "${nginxConfigPath}alone.conf" && ! -e "${nginxConfigPath}alone.stream" ]] && return 0
+        echoContent red " ---> 找不到 Nginx，无法检查入口配置。" >&2
         return 1
     fi
-    xray_agent_nginx_sync_xray_proxy_protocol "${accept_proxy_protocol}"
-    backupNginxConfig cleanupBackup
-    [[ "${json_backup_owned}" == "true" ]] && xray_agent_nginx_cleanup_reverse_proxy_backup "${json_backup_dir}"
-    handleNginx stop
-    handleNginx start
-    if [[ -n "${coreInstallType:-}" ]]; then
-        reloadCore
+    if ! markers="$(nginx -T | awk -v stream="${nginxConfigPath}alone.stream" -v http="${nginxConfigPath}alone.conf" '
+        /^# configuration file / {
+            print
+            sub(/^# configuration file /, "")
+            sub(/:$/, "")
+            file = $0
+            pending = ""
+            next
+        }
+        {
+            sub(/#.*/, "")
+            if ($0 ~ /^[[:space:]]*$/) next
+            line = pending $0
+            pending = (line ~ /(^|[;{[:space:]])listen[[:space:]]*$/ ? "listen " : "")
+            if (file != stream && line ~ /(^|[;{[:space:]])listen[[:space:]]+([^;[:space:]]*:)?443([;[:space:]]|$)/) other443 = 1
+            if (file != http && line ~ /(^|[;{[:space:]])listen[[:space:]]+([^;[:space:]]*:)?31300([;[:space:]]|$)/) other31300 = 1
+        }
+        END {
+            if (other443) print "other443"
+            if (other31300) print "other31300"
+        }
+    ')"; then
+        echoContent red " ---> Nginx 配置检查失败，请检查模块版本、http_v2/grpc、stream 和 ssl_preread。" >&2
+        echoContent yellow " ---> 若出现 module version ... instead of ...，请安装与 Nginx 匹配的动态模块。" >&2
+        return 1
     fi
+    if { [[ -f "${nginxConfigPath}alone.stream" ]] && grep -Fxq other443 <<<"$markers"; } ||
+        { [[ -f "${nginxConfigPath}alone.conf" ]] && grep -Fxq other31300 <<<"$markers"; }; then
+        echoContent red " ---> 其他 Nginx 配置也声明了本项目需要的 443 或 31300，拒绝重载。请先检查 nginx -T。" >&2
+        return 1
+    fi
+    for config in "${nginxConfigPath}"alone.{conf,stream}; do
+        [[ -f "$config" ]] || continue
+        if ! grep -Fxq "# configuration file $config:" <<<"$markers"; then
+            echoContent red " ---> nginx -T 未加载 $config。请在 http 内包含 *.conf；在 nginx.conf 顶层（http 外）使用 include ${nginxConfigPath}alone.strea[m];，避免重复 stream 块。" >&2
+            return 1
+        fi
+    done
+)
+
+xray_agent_nginx_remove_managed() (
+    local file stage committed=false
+    xray_agent_nginx_has_managed_site || return 0
+    xray_agent_nginx_require_control || return 1
+    stage="$(mktemp -d "${nginxConfigPath}.remove.XXXXXX")" || return 1
+    trap 'exit 1' INT TERM HUP
+    trap '
+        if [[ "$committed" != true ]]; then
+            for file in "$stage"/alone.{conf,stream}; do
+                [[ -f "$file" ]] || continue
+                mv -n -- "$file" "$nginxConfigPath" || exit 1
+            done
+            rmdir -- "$stage" || exit 1
+        fi
+    ' EXIT
+    for file in "${nginxConfigPath}"alone.{conf,stream}; do
+        [[ -f "$file" ]] || continue
+        mv -- "$file" "$stage/" || return 1
+    done
+    xray_agent_nginx_test_config || return 1
+    if systemctl is-active --quiet nginx.service; then
+        systemctl reload nginx.service || return 1
+    fi
+    committed=true
+    rm -rf -- "$stage"
+)
+
+xray_agent_nginx_activate() {
+    local action=start
+    if systemctl is-active --quiet nginx.service; then action=reload; fi
+    nginx_touched=true
+    systemctl "$action" nginx.service && systemctl is-active --quiet nginx.service
 }
 
-xray_agent_nginx_apply_reverse_proxy_update() {
+xray_agent_nginx_prepare_frontdoor() {
     local updated_json="$1"
-    local render_stream="${2:-auto}"
-    local json_backup_dir previous_rollback_dir previous_rollback_set="false" apply_status
-    if [[ "${XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR+x}" == "x" ]]; then
-        previous_rollback_set="true"
-        previous_rollback_dir="${XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR}"
+    local accept_proxy_protocol=false
+    if [[ -n "${updated_json}" ]]; then
+        xray_agent_nginx_save_reverse_proxy_json "${updated_json}" || return 1
     fi
-    json_backup_dir="$(xray_agent_nginx_create_reverse_proxy_backup)"
-    export XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR="${json_backup_dir}"
-    xray_agent_nginx_save_reverse_proxy_json "${updated_json}"
-    if xray_agent_nginx_apply_with_rollback "${render_stream}"; then
-        apply_status=0
-    else
-        apply_status=$?
+    xray_agent_render_nginx_alone_conf current || return 1
+    if xray_agent_nginx_frontdoor_enabled; then
+        xray_agent_render_nginx_stream_conf y || return 1
+        accept_proxy_protocol="$XRAY_AGENT_FRONTDOOR_PROXY_PROTOCOL"
     fi
-    xray_agent_nginx_cleanup_reverse_proxy_backup "${json_backup_dir}"
-    if [[ "${previous_rollback_set}" == "true" ]]; then
-        export XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR="${previous_rollback_dir}"
-    else
-        unset XRAY_AGENT_NGINX_JSON_ROLLBACK_DIR
-    fi
-    return "${apply_status}"
+    xray_agent_nginx_test_config || return 1
+    xray_agent_nginx_sync_xray_proxy_protocol "${accept_proxy_protocol}" || return 1
+    xray_agent_xray_config_test
 }
+
+xray_agent_nginx_apply_reverse_proxy_update() (
+    local backup_dir configfile failed=false committed=false
+    local nginx_state xray_state nginx_attempted=false xray_attempted=false
+    local -a configs inbounds
+    umask 077
+    xray_agent_runtime_lock -x || return 1
+    xray_agent_nginx_require_control || return 1
+    if xray_agent_nginx_frontdoor_enabled; then
+        xray_agent_nginx_confirm_frontdoor_takeover || return 1
+    fi
+    if ! xray_agent_xray_binary_ready; then
+        echoContent red " ---> 缺少 Xray 核心，不能校验入口配置。" >&2
+        return 1
+    fi
+    xray_agent_nginx_reverse_proxy_json >/dev/null || return 1
+    mapfile -t inbounds < <(xray_agent_nginx_xray_frontdoor_config_files)
+    configs=("${inbounds[@]}" "${nginxConfigPath}"alone.{conf,stream} "$(xray_agent_nginx_reverse_proxy_file)")
+    backup_dir="$(mktemp -d)" || return 1
+    for configfile in "${configs[@]}"; do
+        if [[ -e "$configfile.tmp" || -L "$configfile.tmp" ]]; then
+            echoContent red " ---> 请先检查未完成的写入：$configfile.tmp" >&2
+            rm -rf -- "$backup_dir"
+            return 1
+        fi
+        if [[ -L "$configfile" || ( -e "$configfile" && ! -f "$configfile" ) ]] ||
+            ! xray_agent_backup_copy_abs_path "$configfile" "$backup_dir"; then
+            rm -rf -- "$backup_dir"
+            return 1
+        fi
+    done
+    trap 'exit 1' INT TERM HUP
+    trap '
+        trap "" INT TERM HUP
+        if [[ "$committed" != true ]]; then
+            echoContent red " ---> 入口更新失败，正在恢复 Nginx 和 Xray 配置。" >&2
+            for configfile in "${configs[@]}"; do
+                if [[ -f "$backup_dir$configfile" ]]; then
+                    cp -pT --remove-destination -- "$backup_dir$configfile" "$configfile" || failed=true
+                else
+                    rm -f -- "$configfile" || failed=true
+                fi
+            done
+            if [[ "$failed" == false ]]; then
+                if [[ "$nginx_attempted" == true ]]; then
+                    if [[ "$nginx_state" == active ]]; then
+                        xray_agent_nginx_activate || failed=true
+                    else
+                        systemctl stop nginx.service || failed=true
+                    fi
+                fi
+                if [[ "$xray_attempted" == true ]]; then
+                    xray_agent_restart_xray_verified {runtime_lock_fd}<&- || failed=true
+                fi
+            fi
+        fi
+        if [[ "$failed" == true ]]; then
+            echoContent red " ---> 恢复不完整，请检查 $backup_dir" >&2
+            exit 1
+        fi
+        rm -rf -- "$backup_dir"
+    ' EXIT
+    xray_agent_nginx_prepare_frontdoor "${1:-}" || return 1
+    nginx_state="$(systemctl show -p ActiveState --value nginx.service)" || return 1
+    [[ "$nginx_state" == active || "$nginx_state" == inactive || "$nginx_state" == failed ]] || return 1
+    nginx_attempted=true
+    xray_agent_nginx_activate || return 1
+    for configfile in "${inbounds[@]}"; do
+        [[ -f "$configfile" ]] || continue
+        cmp -s "$configfile" "$backup_dir$configfile" && continue
+        xray_state="$(systemctl show -p ActiveState --value xray.service)" || return 1
+        case "$xray_state" in
+            active)
+                xray_attempted=true
+                xray_agent_restart_xray_verified {runtime_lock_fd}<&- || return 1 ;;
+            inactive | failed) ;;
+            *) return 1 ;;
+        esac
+        break
+    done
+    committed=true
+)
 
 xray_agent_nginx_xray_frontdoor_config_files() {
-    printf '%s\n' \
-        "${configPath:-/etc/xray-agent/xray/conf/}02_VLESS_TCP_inbounds.json" \
-        "${configPath:-/etc/xray-agent/xray/conf/}07_VLESS_Reality_TCP_inbounds.json"
+    xray_agent_tls_inbound_file
+    xray_agent_reality_inbound_file
 }
 
 xray_agent_nginx_sync_xray_proxy_protocol() {
     local accept_proxy_protocol="${1:-false}"
-    local configfile
+    local configfile updated
     [[ "${accept_proxy_protocol}" == "true" ]] || accept_proxy_protocol="false"
+    local frontdoor=n
+    if xray_agent_nginx_frontdoor_enabled; then frontdoor=y; fi
+    xray_agent_export_xray_network_template_vars "$accept_proxy_protocol" "$frontdoor"
     while IFS= read -r configfile; do
         [[ -f "${configfile}" ]] || continue
-        jq -e '.inbounds[0]? != null' "${configfile}" >/dev/null 2>&1 || continue
-        xray_agent_json_update_file "${configfile}" '
-          .inbounds[0].streamSettings = (
+        updated="$(jq -c '
+          . as $before
+          | if .inbounds[0] == null then error("missing frontdoor inbound")
+          elif $frontdoor == "y" or $acceptProxyProtocol or .inbounds[0].streamSettings.sockopt.acceptProxyProtocol
+            or .inbounds[0].streamSettings.rawSettings.acceptProxyProtocol
+          then .inbounds[0].listen = $listen else . end
+          | .inbounds[0].streamSettings = (
             (.inbounds[0].streamSettings // {})
             | .rawSettings = ((.rawSettings // {}) + {acceptProxyProtocol:$acceptProxyProtocol})
             | .sockopt = ((.sockopt // {}) + {acceptProxyProtocol:$acceptProxyProtocol})
           )
-        ' --argjson acceptProxyProtocol "${accept_proxy_protocol}"
+          | select(. != $before)
+        ' --arg frontdoor "$frontdoor" --argjson acceptProxyProtocol "$accept_proxy_protocol" \
+            --arg listen "$XRAY_PUBLIC_LISTEN_ADDRESS" "$configfile")" || return 1
+        [[ -n "$updated" ]] || continue
+        xray_agent_json_write "$configfile" "$updated" || return 1
     done < <(xray_agent_nginx_xray_frontdoor_config_files)
 }
 
-xray_agent_cleanup_default_nginx_site() {
-    rm -f "${nginxConfigPath}default.conf"
-    rm -f /etc/nginx/sites-enabled/default
-    rm -f /etc/nginx/sites-available/default
-}
-
 xray_agent_render_nginx_stream_conf() {
-    local reuse_443="$1"
-    if [[ "${reuse_443}" != "y" ]]; then
-        rm -f "${nginxConfigPath}alone.stream"
-        return 0
+    XRAY_AGENT_FRONTDOOR_PROXY_PROTOCOL=false
+    if [[ "$1" != y ]]; then
+        xray_agent_nginx_check_targets || return 1
+        rm -f -- "${nginxConfigPath}alone.stream"
+        return
     fi
-
-    local formattedRealityServerNames realityDomainConfig="" legacyDomainConfig="" legacyUpstreams=""
-    local proxy_json legacy_index server_name target backend_name proxy_mode
-    formattedRealityServerNames=$(echo "${RealityServerNames}" | sed 's/"//g' | sed 's/,/ /g')
-    for name in $formattedRealityServerNames; do
-        realityDomainConfig="${realityDomainConfig}        ${name} reality_backend;"$'\n'
-    done
-
-    proxy_json="$(xray_agent_nginx_reverse_proxy_json)"
-    legacy_index=0
+    local proxy_json server_name target backend_name stream_index=0
+    local -a names
+    local -A routes
+    xray_agent_cert_domain_valid "$domain" && xray_agent_nginx_validate_stream_target "127.0.0.1:$Port" || {
+        echoContent red " ---> 共用 443 需要有效的 TLS 域名和非 443 后端端口。" >&2
+        return 1
+    }
+    routes["${domain,,}"]=vision_backend
+    export NGINX_STREAM_SERVER_NAME_MAP="        $domain vision_backend;"
+    export NGINX_STREAM_EXTRA_UPSTREAMS=""
+    if [[ -n "${RealityPort:-}${RealityServerNames:-}" ]]; then
+        [[ -n "$RealityServerNames" && "$RealityPort" != "$Port" ]] &&
+            xray_agent_nginx_validate_stream_target "127.0.0.1:$RealityPort" || return 1
+        IFS=, read -ra names <<<"${RealityServerNames//\"/}"
+        for server_name in "${names[@]}"; do
+            if ! xray_agent_cert_domain_valid "$server_name" || [[ -n "${routes[${server_name,,}]:-}" ]]; then
+                echoContent red " ---> 443 分流的 REALITY SNI 无效或重复：$server_name" >&2
+                return 1
+            fi
+            routes["${server_name,,}"]=reality_backend
+            NGINX_STREAM_SERVER_NAME_MAP+=$'\n'"        $server_name reality_backend;"
+        done
+        NGINX_STREAM_EXTRA_UPSTREAMS="    upstream reality_backend { server $(xray_agent_loopback_endpoint "$RealityPort"); }"
+    fi
+    proxy_json="$(xray_agent_nginx_reverse_proxy_json)" || return 1
     while IFS='|' read -r server_name target; do
-        [[ -n "${server_name}" && -n "${target}" ]] || continue
-        if ! xray_agent_validate_domain "${server_name}" || ! xray_agent_nginx_validate_stream_target "${target}"; then
-            echoContent yellow " ---> 跳过不合法的高级 HTTPS 透传后端: ${server_name} -> ${target}" >&2
-            continue
+        if ! xray_agent_cert_domain_valid "$server_name" || ! xray_agent_nginx_validate_stream_target "$target" ||
+            [[ -n "${routes[${server_name,,}]:-}" ]]; then
+            echoContent red " ---> HTTPS 透传后端地址无效或 SNI 冲突：$server_name" >&2
+            return 1
         fi
-        legacy_index=$((legacy_index + 1))
-        backend_name="legacy_https_backend_${legacy_index}"
-        legacyDomainConfig="${legacyDomainConfig}        ${server_name} ${backend_name};"$'\n'
-        legacyUpstreams="${legacyUpstreams}    upstream ${backend_name} {"$'\n'
-        legacyUpstreams="${legacyUpstreams}        server ${target};"$'\n'
-        legacyUpstreams="${legacyUpstreams}    }"$'\n\n'
-    done < <(printf '%s\n' "${proxy_json}" | jq -r '.sites[]? | select(.enabled == true and .mode == "stream_tls") | "\(.server_name)|\(.upstream)"')
-
-    proxy_mode="$(xray_agent_nginx_resolved_proxy_protocol_mode)"
-    export NGINX_STREAM_DEFAULT_TARGET="vision_backend"
-    export NGINX_STREAM_SERVER_NAME_MAP="        ${domain} vision_backend;"$'\n'"${realityDomainConfig}${legacyDomainConfig}"
-    export NGINX_STREAM_VISION_TARGET="$(xray_agent_loopback_endpoint "${Port}")"
-    export NGINX_STREAM_REALITY_TARGET="$(xray_agent_loopback_endpoint "${RealityPort:-443}")"
-    export NGINX_STREAM_PORT="443"
-    export NGINX_STREAM_EXTRA_UPSTREAMS="${legacyUpstreams}"
+        stream_index=$((stream_index + 1))
+        backend_name="stream_https_backend_$stream_index"
+        routes["${server_name,,}"]="$backend_name"
+        NGINX_STREAM_SERVER_NAME_MAP+=$'\n'"        $server_name $backend_name;"
+        NGINX_STREAM_EXTRA_UPSTREAMS+=$'\n'"    upstream $backend_name { server $target; }"
+    done < <(jq -r '.sites[] | select(.enabled and .mode == "stream_tls") | "\(.server_name)|\(.upstream)"' <<<"$proxy_json")
+    export NGINX_STREAM_VISION_TARGET="$(xray_agent_loopback_endpoint "$Port")"
     export NGINX_STREAM_PROXY_PROTOCOL_DIRECTIVE=""
-    if [[ "${proxy_mode}" == "on" ]]; then
+    XRAY_AGENT_FRONTDOOR_PROXY_PROTOCOL="$(xray_agent_nginx_resolved_proxy_protocol_bool)" || return 1
+    if [[ "$XRAY_AGENT_FRONTDOOR_PROXY_PROTOCOL" == true ]]; then
         NGINX_STREAM_PROXY_PROTOCOL_DIRECTIVE="        proxy_protocol on;"
     fi
     export NGINX_STREAM_LISTEN_DIRECTIVES
-    NGINX_STREAM_LISTEN_DIRECTIVES="$(xray_agent_nginx_stream_listen_directives "${NGINX_STREAM_PORT}")"
+    NGINX_STREAM_LISTEN_DIRECTIVES="$(xray_agent_nginx_stream_listen_directives 443)" || return 1
     export XRAY_DOLLAR='$'
-    xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/nginx/alone.stream.tpl" "${nginxConfigPath}alone.stream"
+    xray_agent_nginx_write_site alone.stream
 }

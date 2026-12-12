@@ -4,155 +4,118 @@ if [[ -z "${XRAY_AGENT_PROJECT_ROOT:-}" ]]; then
     XRAY_AGENT_PROJECT_ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
-xray_agent_uuid_exists_anywhere() {
-    local candidate_uuid="$1"
-    local config_file
-    while IFS= read -r config_file; do
-        [[ -f "${config_file}" ]] || continue
-        if jq -e --arg uuid "${candidate_uuid}" 'any(.inbounds[0].settings.clients[]?; (.id? == $uuid) or (.auth? == $uuid))' "${config_file}" >/dev/null 2>&1; then
-            return 0
-        fi
-    done < <(find "${configPath}" -maxdepth 1 -type f -name "*_inbounds.json" 2>/dev/null)
-    return 1
-}
+xray_agent_validate_account_set() (
+    shopt -s dotglob
+    xray_agent_xhttp_installed && ! xray_agent_has_retired_inbounds &&
+        xray_agent_validate_inbound_source || return 1
+    jq -ne --arg hy "$(xray_agent_hysteria2_inbound_file)" '
+        [inputs | input_filename as $file | .inbounds[]? |
+            (if $file == $hy then "hysteria"
+             elif $file | endswith("_inbounds.json") then "vless"
+             else "dokodemo-door" end) as $expected
+            | if .protocol == $expected then .tag else error("入站协议与文件不符: " + $file) end]
+        | all(type=="string" and length>0) and (unique|length)==length
+    ' "${configPath}"*.json >/dev/null || return 1
+    jq -e --arg pattern "${XRAY_AGENT_UUID_PATTERN}" '
+        .inbounds[0].settings.clients | map(.id)
+        | all(test($pattern) and length==36) and (unique_by(ascii_downcase)|length)==length
+    ' "$(xray_agent_xhttp_inbound_file)" >/dev/null
+)
 
-customUUID() {
-    read -r -p "请输入合法的UUID，[回车]随机UUID:" currentCustomUUID
-    if [[ -z "${currentCustomUUID}" ]]; then
-        currentCustomUUID=$(${ctlPath} uuid)
-        echoContent yellow "uuid：${currentCustomUUID}"
-        return 0
-    fi
-
-    if ! xray_agent_validate_uuid "${currentCustomUUID}"; then
-        echoContent red " ---> UUID格式不合法，请重新输入"
-        currentCustomUUID=
-        customUUID
-        return 0
-    fi
-
-    if xray_agent_uuid_exists_anywhere "${currentCustomUUID}"; then
-        echoContent red " ---> UUID已存在，请重新输入"
-        currentCustomUUID=
-        customUUID
-        return 0
-    fi
-}
-
-xray_agent_append_client_to_inbound() {
-    local target_file="$1"
-    local client_json="$2"
-    xray_agent_json_update_file "${target_file}" '.inbounds[0].settings.clients += [$client]' --argjson client "${client_json}"
-}
-
-addUser() {
-    read -r -p "请输入要添加的用户数量:" userNum
-    if ! [[ "${userNum}" =~ ^[0-9]+$ ]] || [[ "${userNum}" -le 0 ]]; then
-        echoContent red " ---> 用户数量必须是大于 0 的整数"
-        return 0
-    fi
-    if [[ "${userNum}" == "1" ]]; then
-        customUUID
-    fi
-    while [[ ${userNum} -gt 0 ]]; do
-        ((userNum--)) || true
-        if [[ -n "${currentCustomUUID}" ]]; then
-            uuid=${currentCustomUUID}
+xray_agent_stage_accounts() (
+    local XRAY_AGENT_XRAY_CONF_DIR="$1" configPath="$1/"
+    local action="$2" ids="$3" profile file clients flow
+    flow="$(xray_agent_xhttp_vision_flow_for_share)" || return 1
+    for profile in vless_tcp_tls vless_reality_tcp vless_xhttp hysteria2; do
+        xray_agent_load_protocol_profile "${profile}" || return 1
+        file="${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
+        [[ -f "${file}" ]] || continue
+        if [[ "${action}" == add ]]; then
+            clients="$(xray_agent_generate_clients_json "${XRAY_AGENT_PROTOCOL_CLIENT_KIND}" "${ids}" "${flow}")" || return 1
+            xray_agent_json_update_file "${file}" '.inbounds[0].settings.clients += $clients' \
+                --argjson clients "${clients}" || return 1
         else
-            uuid=$(${ctlPath} uuid)
-        fi
-        users="{\"id\":\"${uuid}\",\"flow\":\"xtls-rprx-vision\",\"alterId\":0}"
-        if echo "${currentInstallProtocolType}" | grep -q 0; then
-            local vless_tcp_user="${users//\,\"alterId\":0/}"
-            xray_agent_append_client_to_inbound "${configPath}${frontingType}.json" "${vless_tcp_user}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 1; then
-            local vless_ws_user="${users//\,\"alterId\":0/}"
-            vless_ws_user="${vless_ws_user//\"flow\":\"xtls-rprx-vision\"\,/}"
-            xray_agent_append_client_to_inbound "${configPath}03_VLESS_WS_inbounds.json" "${vless_ws_user}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 2; then
-            local vmess_user="${users//\"flow\":\"xtls-rprx-vision\"\,/}"
-            xray_agent_append_client_to_inbound "${configPath}05_VMess_WS_inbounds.json" "${vmess_user}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 7; then
-            local reality_user="${users//\,\"alterId\":0/}"
-            xray_agent_append_client_to_inbound "${configPath}${RealityfrontingType}.json" "${reality_user}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 8; then
-            local xhttp_user
-            if declare -F xray_agent_xhttp_vless_client_json >/dev/null 2>&1; then
-                xhttp_user="$(xray_agent_xhttp_vless_client_json "${uuid}")"
-            else
-                xhttp_user="$(jq -nc --arg id "${uuid}" '{id:$id}')"
-            fi
-            xray_agent_append_client_to_inbound "${configPath}08_VLESS_XHTTP_inbounds.json" "${xhttp_user}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 9; then
-            local hysteria2_user
-            hysteria2_user="$(jq -nc --arg auth "${uuid}" '{auth:$auth,level:0,email:$auth}')"
-            xray_agent_append_client_to_inbound "${configPath}09_Hysteria2_inbounds.json" "${hysteria2_user}"
+            xray_agent_json_update_file "${file}" '
+                .inbounds[0] |= (.protocol as $protocol | .settings.clients |=
+                    map(select((if $protocol=="hysteria" then .auth else .id end) != $id)))
+            ' --arg id "${ids}" || return 1
         fi
     done
-    reloadCore
+    xray_agent_validate_account_set
+)
+
+xray_agent_require_account_set() {
+    if ! xray_agent_validate_account_set; then
+        echoContent red " ---> 入站布局或账号不一致，请先恢复有效配置" >&2
+        return 1
+    fi
 }
 
-xray_agent_remove_client_from_inbound() {
-    local target_file="$1"
-    local user_id="$2"
-    xray_agent_json_update_file "${target_file}" '(.inbounds[0].settings.clients|=. - map(select((.id? == $uid) or (.auth? == $uid))))' --arg uid "${user_id}"
+xray_agent_account_source() {
+    xray_agent_lock_inbound_config || return 1
+    xray_agent_require_account_set
 }
 
-removeUser() {
-    if [[ "${coreInstallType}" == "3" ]]; then
-        userIds=$(jq -r -c .inbounds[0].settings.clients[].id "${configPath}${frontingType}.json" "${configPath}${RealityfrontingType}.json" | sort | uniq)
-    elif [[ "${coreInstallType}" == "2" ]]; then
-        userIds=$(jq -r -c .inbounds[0].settings.clients[].id "${configPath}${RealityfrontingType}.json" | sort | uniq)
-    else
-        userIds=$(jq -r -c .inbounds[0].settings.clients[].id "${configPath}${frontingType}.json" | sort | uniq)
+xray_agent_account_ids() (
+    set -o pipefail
+    jq -er '.inbounds[0].settings.clients[].id' "$(xray_agent_xhttp_inbound_file)" | sort
+)
+
+addUser() (
+    local count uuid= ids= existing
+    xray_agent_account_source || return 1
+    read -r -p "请输入要添加的用户数量:" count || return 1
+    if ! xray_agent_positive_integer "${count}"; then
+        echoContent red " ---> 用户数量必须是大于 0 的整数"
+        return 1
     fi
-    if [[ -f "${configPath}09_Hysteria2_inbounds.json" ]]; then
-        userIds=$({ printf '%s\n' "${userIds}"; jq -r -c '.inbounds[0].settings.clients[]?.auth' "${configPath}09_Hysteria2_inbounds.json" | tr -d '\r'; } | sed '/^$/d' | sort | uniq)
+    if [[ "${count}" == 1 ]]; then
+        existing="$(xray_agent_inbound_clients_csv "$(xray_agent_xhttp_inbound_file)")" || return 1
+        while true; do
+            IFS= read -r -p "请输入合法的UUID，[回车]随机UUID:" uuid || return 1
+            [[ -n "${uuid}" ]] || break
+            if xray_agent_validate_uuid "${uuid}" && [[ ",${existing,,}," != *",${uuid,,},"* ]]; then
+                ids="${uuid}"
+                break
+            fi
+            echoContent red " ---> UUID格式不合法或已存在，请重新输入"
+        done
     fi
-    if [[ -z "${userIds}" ]]; then
-        echoContent yellow " ---> 当前没有可删除的用户"
-        return 0
+    if [[ -z "${ids}" ]]; then
+        local remaining
+        for ((remaining=count; remaining>0; remaining--)); do
+            uuid="$("${ctlPath}" uuid)" && xray_agent_validate_uuid "${uuid}" || return 1
+            ids+="${ids:+,}${uuid}"
+        done
+        [[ "${count}" != 1 ]] || echoContent yellow "uuid：${uuid}"
     fi
-    echo "${userIds}" | awk '{print NR""":"$0}'
-    read -r -p "请选择要删除的用户编号[仅支持单个删除]:" delUserIndex
-    mapfile -t userIdsArray <<< "${userIds}"
-    if ! [[ "${delUserIndex}" =~ ^[0-9]+$ ]] || [[ "${delUserIndex}" -lt 1 || "${delUserIndex}" -gt "${#userIdsArray[@]}" ]]; then
+    xray_agent_apply_inbound_change accounts add "${ids}"
+)
+
+removeUser() (
+    local users index selected
+    local -a accounts
+    xray_agent_account_source || return 1
+    users="$(xray_agent_account_ids)" || return 1
+    mapfile -t accounts <<<"${users}"
+    if (( ${#accounts[@]} <= 1 )); then
+        echoContent yellow " ---> 至少保留一个账号，请先添加新用户"
+        return 1
+    fi
+    printf '%s\n' "${users}" | awk '{print NR ":" $0}'
+    read -r -p "请选择要删除的用户编号[仅支持单个删除]:" index || return 1
+    if ! xray_agent_positive_integer "${index}" || (( index > ${#accounts[@]} )); then
         echoContent red " ---> 选择错误"
+        return 1
+    fi
+    selected="${accounts[index-1]}"
+    xray_agent_account_removal_impact "${selected}"
+    if ! xray_agent_confirm_danger "确认删除该用户？"; then
+        echoContent yellow " ---> 已取消"
         return 0
     fi
-    userIdToDelete=${userIdsArray[$((delUserIndex-1))]}
-    if [[ -n "${userIdToDelete}" ]]; then
-        xray_agent_account_removal_impact "${userIdToDelete}"
-        if ! xray_agent_confirm_danger "确认删除该用户？"; then
-            echoContent yellow " ---> 已取消"
-            return 0
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 0; then
-            xray_agent_remove_client_from_inbound "${configPath}${frontingType}.json" "${userIdToDelete}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 1; then
-            xray_agent_remove_client_from_inbound "${configPath}03_VLESS_WS_inbounds.json" "${userIdToDelete}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 2; then
-            xray_agent_remove_client_from_inbound "${configPath}05_VMess_WS_inbounds.json" "${userIdToDelete}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 7; then
-            xray_agent_remove_client_from_inbound "${configPath}${RealityfrontingType}.json" "${userIdToDelete}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 8; then
-            xray_agent_remove_client_from_inbound "${configPath}08_VLESS_XHTTP_inbounds.json" "${userIdToDelete}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 9; then
-            xray_agent_remove_client_from_inbound "${configPath}09_Hysteria2_inbounds.json" "${userIdToDelete}"
-        fi
-        reloadCore
-    fi
-}
+    xray_agent_apply_inbound_change accounts remove "${selected}"
+)
 
 manageUser() {
     manageAccount "$@"
@@ -169,12 +132,10 @@ xray_agent_account_count_for_file() {
 
 xray_agent_account_protocol_matrix() {
     echoContent skyBlue "-------------------------账号数量-----------------------------"
-    echoContent yellow "VLESS TCP TLS: $(xray_agent_account_count_for_file "${configPath}${frontingType:-02_VLESS_TCP_inbounds}.json")"
-    echoContent yellow "VLESS WS TLS: $(xray_agent_account_count_for_file "${configPath}03_VLESS_WS_inbounds.json")"
-    echoContent yellow "VMess WS TLS: $(xray_agent_account_count_for_file "${configPath}05_VMess_WS_inbounds.json")"
-    echoContent yellow "VLESS TCP Reality: $(xray_agent_account_count_for_file "${configPath}${RealityfrontingType:-07_VLESS_Reality_TCP_inbounds}.json")"
-    echoContent yellow "VLESS XHTTP: $(xray_agent_account_count_for_file "${configPath}08_VLESS_XHTTP_inbounds.json")"
-    echoContent yellow "Hysteria2: $(xray_agent_account_count_for_file "${configPath}09_Hysteria2_inbounds.json")"
+    echoContent yellow "VLESS TCP TLS: $(xray_agent_account_count_for_file "$(xray_agent_tls_inbound_file)")"
+    echoContent yellow "VLESS TCP Reality: $(xray_agent_account_count_for_file "$(xray_agent_reality_inbound_file)")"
+    echoContent yellow "VLESS XHTTP: $(xray_agent_account_count_for_file "$(xray_agent_xhttp_inbound_file)")"
+    echoContent yellow "Hysteria2: $(xray_agent_account_count_for_file "$(xray_agent_hysteria2_inbound_file)")"
 }
 
 xray_agent_account_user_exists_in_file() {
@@ -187,12 +148,10 @@ xray_agent_account_user_exists_in_file() {
 xray_agent_account_removal_impact() {
     local user_id="$1"
     local affected=()
-    xray_agent_account_user_exists_in_file "${configPath}${frontingType}.json" "${user_id}" && affected+=("VLESS TCP TLS")
-    xray_agent_account_user_exists_in_file "${configPath}03_VLESS_WS_inbounds.json" "${user_id}" && affected+=("VLESS WS TLS")
-    xray_agent_account_user_exists_in_file "${configPath}05_VMess_WS_inbounds.json" "${user_id}" && affected+=("VMess WS TLS")
-    xray_agent_account_user_exists_in_file "${configPath}${RealityfrontingType}.json" "${user_id}" && affected+=("VLESS TCP Reality")
-    xray_agent_account_user_exists_in_file "${configPath}08_VLESS_XHTTP_inbounds.json" "${user_id}" && affected+=("VLESS XHTTP")
-    xray_agent_account_user_exists_in_file "${configPath}09_Hysteria2_inbounds.json" "${user_id}" && affected+=("Hysteria2")
+    xray_agent_account_user_exists_in_file "$(xray_agent_tls_inbound_file)" "${user_id}" && affected+=("VLESS TCP TLS")
+    xray_agent_account_user_exists_in_file "$(xray_agent_reality_inbound_file)" "${user_id}" && affected+=("VLESS TCP Reality")
+    xray_agent_account_user_exists_in_file "$(xray_agent_xhttp_inbound_file)" "${user_id}" && affected+=("VLESS XHTTP")
+    xray_agent_account_user_exists_in_file "$(xray_agent_hysteria2_inbound_file)" "${user_id}" && affected+=("Hysteria2")
     echoContent yellow "将删除用户: ${user_id}"
     if [[ "${#affected[@]}" -gt 0 ]]; then
         echoContent yellow "影响协议: $(xray_agent_join_by ', ' "${affected[@]}")"
@@ -202,14 +161,8 @@ xray_agent_account_removal_impact() {
 }
 
 xray_agent_accounts_include_reality_share() {
-    if echo "${currentInstallProtocolType:-}" | grep -q 7; then
-        return 0
-    fi
-    if echo "${currentInstallProtocolType:-}" | grep -q 8 &&
-        [[ "${coreInstallType:-}" == "2" || "${coreInstallType:-}" == "3" ]]; then
-        return 0
-    fi
-    return 1
+    [[ "${currentInstallProtocolType:-}" == *7* ||
+        ( "${currentInstallProtocolType:-}" == *8* && "${coreInstallType:-}" == [23] ) ]]
 }
 
 xray_agent_prepare_reality_share_address() {
@@ -218,85 +171,40 @@ xray_agent_prepare_reality_share_address() {
     selectedRealityPublicIP="$(xray_agent_select_public_ip_for_reality)" || return 1
 }
 
-xray_agent_reality_share_address_for_output() {
-    if [[ -n "${selectedRealityPublicIP:-}" ]]; then
-        printf '%s\n' "${selectedRealityPublicIP}"
-        return 0
+xray_agent_prepare_account_export() {
+    readInstallType
+    if [[ -z "$coreInstallType" ]]; then
+        echoContent red " ---> 未安装，请先安装 TLS 或 Reality 套餐" >&2
+        return 1
     fi
-    xray_agent_select_public_ip_for_reality
+    xray_agent_require_account_set || return 1
+    readInstallProtocolType
+    readConfigHostPathUUID
 }
 
 showAccounts() {
-    readInstallType
-    readInstallProtocolType
-    readConfigHostPathUUID
-    local show=
+    local users id
+    xray_agent_prepare_account_export || return 1
+    users="$(xray_agent_account_ids)" || return 1
     xray_agent_blank
     echoContent skyBlue "进度 $1/${totalProgress} : 账号"
     xray_agent_prepare_reality_share_address || return 1
-    if echo "${currentInstallProtocolType}" | grep -q 0; then
-        show=1
-        echoContent skyBlue "===================== VLESS TCP TLS ======================"
-        jq .inbounds[0].settings.clients "${configPath}${frontingType}.json" | jq -c '.[]' | while read -r user; do
-            uuid=$(echo "${user}" | jq -r .id)
+    local flag title type
+    for flag in 0 7 8 9; do
+        [[ "$currentInstallProtocolType" == *"$flag"* ]] || continue
+        case "$flag" in
+            0) title="VLESS TCP TLS"; type=vlesstcp ;;
+            7) title="VLESS TCP Reality"; type=vlesstcpreality ;;
+            8) title="VLESS XHTTP"; type=vlessxhttp ;;
+            9) title="Hysteria2"; type=hysteria2 ;;
+        esac
+        echoContent skyBlue "===================== $title ======================"
+        while IFS= read -r id; do
             xray_agent_blank
-            echoContent skyBlue " ---> 账号:${uuid}"
-            defaultBase64Code vlesstcp "${uuid}"
-        done
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 1; then
-        show=1
-        echoContent skyBlue "================================ VLESS WS TLS CDN ================================"
-        jq .inbounds[0].settings.clients "${configPath}03_VLESS_WS_inbounds.json" | jq -c '.[]' | while read -r user; do
-            uuid=$(echo "${user}" | jq -r .id)
-            xray_agent_blank
-            echoContent skyBlue " ---> 账号:${uuid}"
-            defaultBase64Code vlessws "${uuid}"
-        done
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 2; then
-        show=1
-        echoContent skyBlue "================================ VMess WS TLS CDN ================================"
-        jq .inbounds[0].settings.clients "${configPath}05_VMess_WS_inbounds.json" | jq -c '.[]' | while read -r user; do
-            uuid=$(echo "${user}" | jq -r .id)
-            xray_agent_blank
-            echoContent skyBlue " ---> 账号:${uuid}"
-            defaultBase64Code vmessws "${uuid}"
-        done
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 7; then
-        show=1
-        echoContent skyBlue "=============================== VLESS TCP Reality ==============================="
-        jq .inbounds[0].settings.clients "${configPath}${RealityfrontingType}.json" | jq -c '.[]' | while read -r user; do
-            uuid=$(echo "${user}" | jq -r .id)
-            xray_agent_blank
-            echoContent skyBlue " ---> 账号:${uuid}"
-            defaultBase64Code vlesstcpreality "${uuid}"
-        done
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 8; then
-        show=1
-        echoContent skyBlue "=============================== VLESS XHTTP ==============================="
-        jq .inbounds[0].settings.clients "${configPath}08_VLESS_XHTTP_inbounds.json" | jq -c '.[]' | while read -r user; do
-            uuid=$(echo "${user}" | jq -r .id)
-            xray_agent_blank
-            echoContent skyBlue " ---> 账号:${uuid}"
-            defaultBase64Code vlessxhttp "${uuid}"
-        done
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 9; then
-        show=1
-        echoContent skyBlue "=============================== Hysteria2 ==============================="
-        jq .inbounds[0].settings.clients "${configPath}09_Hysteria2_inbounds.json" | jq -c '.[]' | while read -r user; do
-            uuid=$(echo "${user}" | jq -r .auth | tr -d '\r')
-            xray_agent_blank
-            echoContent skyBlue " ---> 账号:${uuid}"
-            defaultBase64Code hysteria2 "${uuid}"
-        done
-    fi
-    if [[ -z "${show}" ]]; then
-        echoContent red " ---> 未安装"
-    fi
+            echoContent skyBlue " ---> 账号:$id"
+            defaultBase64Code "$type" "$id" || return 1
+        done <<<"$users"
+    done
 }
 
 manageAccount() {
@@ -340,9 +248,9 @@ xray_agent_reality_share_params() {
     local public_key sid spider_x pqv
     public_key="$(xray_agent_reality_public_key_value || true)"
     [[ -n "${public_key}" ]] || return 1
+    pqv="$(xray_agent_reality_mldsa65_verify_value)" || return 1
     spider_x="${RealitySpiderX:-/}"
     printf '&pbk=%s' "$(xray_agent_urlencode "${public_key}")"
-    pqv="$(xray_agent_reality_mldsa65_verify_value || true)"
     if [[ -n "${pqv}" ]]; then
         printf '&pqv=%s' "$(xray_agent_urlencode "${pqv}")"
     fi
@@ -357,7 +265,7 @@ xray_agent_reality_share_params() {
 xray_agent_share_encryption_for_profile() {
     local profile_name="$1"
     case "${profile_name}" in
-        vless_ws_tls | vless_xhttp)
+        vless_xhttp)
             if [[ -z "${VLESSEncryption:-}" && -n "${VLESSDecryption:-}" && "${VLESSDecryption}" != "none" ]]; then
                 VLESSEncryption="$(xray_agent_vless_encryption_from_decryption "${VLESSDecryption}" || true)"
             fi
@@ -376,29 +284,18 @@ xray_agent_tls_share_params() {
     if [[ -n "${ech_config_list}" ]]; then
         params="${params}&ech=$(xray_agent_urlencode "${ech_config_list}")"
     fi
-    cert_hash="$(xray_agent_tls_leaf_sha256 "${TLSDomain:-${domain:-}}" || true)"
-    if [[ -n "${cert_hash}" ]]; then
+    local name="${TLSDomain:-${domain:-}}"
+    if xray_agent_acme_method "$name" >/dev/null &&
+        xray_agent_cert_trusted "${XRAY_AGENT_TLS_DIR}/${name}.crt" "${sni}"; then
+        printf '%s\n' "${params}"
+        return 0
+    fi
+    if [[ -f "${XRAY_AGENT_TLS_DIR}/${name}.crt" ]]; then
+        cert_hash="$(xray_agent_tls_leaf_sha256 "${name}")" || return 1
         params="${params}&pcs=$(xray_agent_urlencode "${cert_hash}")"
         params="${params}&vcn=$(xray_agent_urlencode "${sni}")"
     fi
     printf '%s\n' "${params}"
-}
-
-xray_agent_share_finalmask_param() {
-    local profile_name="$1"
-    local finalmask_value
-    case "${profile_name}" in
-        vless_xhttp)
-            if declare -F xray_agent_xhttp_finalmask_share_value >/dev/null 2>&1 &&
-                xray_agent_xray_supports_finalmask; then
-                finalmask_value="$(xray_agent_xhttp_finalmask_share_value)"
-                if [[ -n "${finalmask_value}" ]]; then
-                    printf '&fm=%s\n' "$(xray_agent_urlencode "${finalmask_value}")"
-                fi
-            fi
-            ;;
-    esac
-    return 0
 }
 
 xray_agent_vless_profile_share_uri() {
@@ -407,16 +304,18 @@ xray_agent_vless_profile_share_uri() {
     local variant="${3:-}"
     xray_agent_load_protocol_profile "${profile_name}" || return 1
 
-    local address port sni share_path security mode reality_params
-    local encryption tls_params finalmask_params flow_value
+    local address port sni share_path security mode
+    local encryption tls_params flow_value
     address="$(xray_agent_protocol_address_value "${variant}")" || return 1
     [[ -n "${address}" ]] || return 1
     port="$(xray_agent_protocol_port_value "${variant}")"
     sni="$(xray_agent_protocol_sni_value "${variant}")"
     share_path="$(xray_agent_protocol_path_value)"
-    security="$(xray_agent_protocol_security_value "${variant}")"
-    mode="${XHTTPMode:-${XRAY_AGENT_PROTOCOL_MODE:-auto}}"
-    [[ -n "${mode}" ]] || mode="auto"
+    security="$(xray_agent_protocol_variant "${variant}")"
+    mode="${XHTTPMode:-${XRAY_AGENT_PROTOCOL_MODE}}"
+    if [[ "${security}" == tls && "${XRAY_AGENT_PROTOCOL_TRANSPORT}" == xhttp ]]; then
+        mode="$(xray_agent_xhttp_tls_client_mode)" || return 1
+    fi
     encryption="$(xray_agent_share_encryption_for_profile "${profile_name}")"
 
     local XRAY_SHARE_UUID
@@ -434,7 +333,6 @@ xray_agent_vless_profile_share_uri() {
     local XRAY_SHARE_TLS_PARAMS=""
     local XRAY_SHARE_ENCRYPTION
     local XRAY_SHARE_FLOW_PARAM=""
-    local XRAY_SHARE_FM_PARAM=""
     local XRAY_SHARE_NAME
 
     XRAY_SHARE_UUID="$(xray_agent_urlencode "${id}")"
@@ -450,26 +348,21 @@ xray_agent_vless_profile_share_uri() {
     XRAY_SHARE_ENCRYPTION="$(xray_agent_urlencode "${encryption}")"
     XRAY_SHARE_NAME="$(xray_agent_urlencode "${id}")"
 
-    if [[ "${profile_name}" == "vless_xhttp" ]] && declare -F xray_agent_xhttp_vision_flow_for_share >/dev/null 2>&1; then
-        flow_value="$(xray_agent_xhttp_vision_flow_for_share)"
+    if [[ "${profile_name}" == "vless_xhttp" ]]; then
+        flow_value="$(xray_agent_xhttp_vision_flow_for_share)" || return 1
         if [[ -n "${flow_value}" ]]; then
             XRAY_SHARE_FLOW_PARAM="&flow=$(xray_agent_urlencode "${flow_value}")"
         fi
     fi
 
-    if [[ "${security}" == "tls" && "${XRAY_AGENT_PROTOCOL_TRANSPORT}" == "xhttp" && -n "${XRAY_AGENT_PROTOCOL_ALPN}" ]]; then
+    if [[ "${security}" == tls && "${XRAY_AGENT_PROTOCOL_TRANSPORT}" == xhttp && -n "${XRAY_AGENT_PROTOCOL_ALPN}" ]]; then
         XRAY_SHARE_ALPN_PARAM="&alpn=${XRAY_SHARE_ALPN}"
     fi
     if [[ "${security}" == "reality" ]]; then
-        reality_params="$(xray_agent_reality_share_params)" || return 1
-        XRAY_SHARE_REALITY_PARAMS="${reality_params}"
+        XRAY_SHARE_REALITY_PARAMS="${4:-$(xray_agent_reality_share_params)}" || return 1
     elif [[ "${security}" == "tls" ]]; then
-        tls_params="$(xray_agent_tls_share_params "${sni}")"
+        tls_params="$(xray_agent_tls_share_params "${sni}")" || return 1
         XRAY_SHARE_TLS_PARAMS="${tls_params}"
-    fi
-    finalmask_params="$(xray_agent_share_finalmask_param "${profile_name}")"
-    if [[ -n "${finalmask_params}" ]]; then
-        XRAY_SHARE_FM_PARAM="${finalmask_params}"
     fi
 
     xray_agent_render_share_template_text "${XRAY_AGENT_PROTOCOL_SHARE_TEMPLATE}"
@@ -489,10 +382,7 @@ xray_agent_print_vless_profile_share() {
 }
 
 xray_agent_build_vless_uri() {
-    local profile_name="$1"
-    local id="$2"
-    local variant="${3:-}"
-    xray_agent_vless_profile_share_uri "${profile_name}" "${id}" "${variant}"
+    xray_agent_vless_profile_share_uri "$@"
 }
 
 defaultBase64Code() {
@@ -505,22 +395,14 @@ defaultBase64Code() {
             echoContent yellow " ---> 手动填写信息 (VLESS+TCP+TLS)"
             echoContent green "协议类型: VLESS，地址: ${domain}，端口: $(xray_agent_share_port_for_profile vless_tcp_tls)，用户ID: ${id}，安全: tls，传输方式: tcp，flow: xtls-rprx-vision，账户名: ${id}"
             ;;
-        vlessws)
-            echoContent yellow " ---> 通用格式 (VLESS+WS+TLS)"
-            xray_agent_print_vless_profile_share "vless_ws_tls" "${id}"
-            echoContent yellow " ---> 手动填写信息 (VLESS+WS+TLS)"
-            echoContent green "协议类型: VLESS，地址: ${domain}，Host/SNI: ${domain}，端口: $(xray_agent_share_port_for_profile vless_ws_tls)，用户ID: ${id}，安全: tls，传输方式: ws，路径: /${path}ws，encryption: $(xray_agent_share_encryption_for_profile vless_ws_tls)，账户名: ${id}"
-            ;;
-        vmessws)
-            xray_agent_print_vmess_share "${id}"
-            ;;
         vlesstcpreality)
             echoContent yellow " ---> 通用格式 (VLESS+TCP+Reality)"
             if xray_agent_print_vless_profile_share "vless_reality_tcp" "${id}"; then
-                local reality_address
-                reality_address="$(xray_agent_reality_share_address_for_output)" || return 1
+                local reality_address verify
+                verify="$(xray_agent_reality_mldsa65_verify_value)" || return 1
+                reality_address="$(xray_agent_select_public_ip_for_reality)" || return 1
                 echoContent yellow " ---> 手动填写信息 (VLESS+TCP+Reality)"
-                echoContent green "协议类型: VLESS Reality，地址: ${reality_address}，publicKey: ${RealityPublicKey}，pqv: ${RealityMldsa65Verify:-无}，serverNames/SNI: ${RealityServerNames}，端口: $(xray_agent_share_port_for_profile vless_reality_tcp)，用户ID: ${id}，传输方式: tcp，账户名: ${id}"
+                echoContent green "协议类型: VLESS Reality，地址: ${reality_address}，publicKey: ${RealityPublicKey}，pqv: ${verify:-无}，serverNames/SNI: ${RealityServerNames}，端口: $(xray_agent_share_port_for_profile vless_reality_tcp)，用户ID: ${id}，传输方式: tcp，账户名: ${id}"
             fi
             ;;
         vlessxhttp)
@@ -534,7 +416,7 @@ defaultBase64Code() {
                 echoContent yellow " ---> 通用格式 (VLESS+XHTTP+Reality)"
                 if xray_agent_print_vless_profile_share "vless_xhttp" "${id}" "reality"; then
                     local reality_address
-                    reality_address="$(xray_agent_reality_share_address_for_output)" || return 1
+                    reality_address="$(xray_agent_select_public_ip_for_reality)" || return 1
                     echoContent yellow " ---> 手动填写信息 (VLESS+XHTTP+Reality)"
                     echoContent green "协议类型: VLESS XHTTP，地址: ${reality_address}，publicKey: ${RealityPublicKey}，serverNames/SNI: ${RealityServerNames}，端口: $(xray_agent_share_port_for_profile vless_xhttp reality)，用户ID: ${id}，传输方式: XHTTP，client-fingerprint: chrome，encryption: $(xray_agent_share_encryption_for_profile vless_xhttp)，账户名: ${id}"
                 fi
@@ -544,7 +426,7 @@ defaultBase64Code() {
             echoContent yellow " ---> 通用格式 (Hysteria2)"
             echoContent green "$(xray_agent_build_hysteria2_uri "${id}")"
             echoContent yellow " ---> 手动填写信息 (Hysteria2)"
-            echoContent green "协议类型: Hysteria2，地址: ${domain}，端口: $(xray_agent_hysteria2_display_ports)，SNI: ${domain}，auth: ${id}，账户名: ${id}"
+            echoContent green "协议类型: Hysteria2，地址: ${Hysteria2Domain:-${domain}}，端口: $(xray_agent_hysteria2_display_ports)，SNI: ${Hysteria2Domain:-${domain}}，auth: ${id}，账户名: ${id}"
             ;;
     esac
 }
@@ -556,51 +438,9 @@ xray_agent_share_port_for_profile() {
     xray_agent_protocol_port_value "${variant}"
 }
 
-xray_agent_print_vmess_share() {
-    local id="$1"
-    xray_agent_load_protocol_profile "vmess_ws_tls"
-    local XRAY_SHARE_UUID="${id}"
-    local XRAY_SHARE_ADDRESS="${domain}"
-    local XRAY_SHARE_PORT="$(xray_agent_protocol_port_value)"
-    local XRAY_SHARE_SNI="${domain}"
-    local XRAY_SHARE_PATH="${path}vws"
-    local XRAY_SHARE_NAME="${id}"
-    local encoded_json rendered_json
-    rendered_json="$(xray_agent_render_share_template_text "${XRAY_AGENT_PROTOCOL_SHARE_TEMPLATE}")"
-    encoded_json="$(printf '%s' "${rendered_json}" | base64 -w 0)"
-    echoContent yellow " ---> VMess JSON (VMess+WS+TLS)"
-    echoContent green "    ${rendered_json}"
-    echoContent green "vmess://${encoded_json}"
-    echoContent yellow " ---> URI格式 (VMess+WS+TLS)"
-    echoContent green "$(xray_agent_build_vmess_ws_uri "${id}")"
-    xray_agent_blank
-}
-
-xray_agent_build_vmess_ws_uri() {
-    local id="$1"
-    xray_agent_load_protocol_profile "vmess_ws_tls" || return 1
-    local address port sni share_path query
-    address="$(xray_agent_uri_authority_host "$(xray_agent_protocol_address_value "tls")")"
-    port="$(xray_agent_protocol_port_value "tls")"
-    sni="$(xray_agent_protocol_sni_value "tls")"
-    share_path="$(xray_agent_protocol_path_value)"
-    query="security=tls"
-    query="${query}&sni=$(xray_agent_urlencode "${sni}")"
-    query="${query}&alpn=$(xray_agent_urlencode "${XRAY_AGENT_PROTOCOL_ALPN}")"
-    query="${query}&fp=$(xray_agent_urlencode "${XRAY_AGENT_PROTOCOL_FP:-chrome}")"
-    query="${query}&type=ws"
-    query="${query}&host=$(xray_agent_urlencode "${sni}")"
-    query="${query}&path=$(xray_agent_urlencode "${share_path}")"
-    printf 'vmess://%s@%s:%s?%s#%s\n' \
-        "$(xray_agent_urlencode "${id}")" \
-        "${address}" \
-        "${port}" \
-        "${query}" \
-        "$(xray_agent_urlencode "${id}")"
-}
-
 xray_agent_build_hysteria2_uri() {
     local auth="$1"
+    local domain="${Hysteria2Domain:-${domain}}"
     xray_agent_load_protocol_profile "hysteria2" || return 1
     local address port sni XRAY_SHARE_AUTH XRAY_SHARE_ADDRESS XRAY_SHARE_PORT XRAY_SHARE_SNI XRAY_SHARE_MPORT_PARAM XRAY_SHARE_NAME
     address="$(xray_agent_protocol_address_value "tls")"

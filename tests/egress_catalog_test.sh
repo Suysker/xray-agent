@@ -9,16 +9,7 @@ trap 'rm -rf -- "${XRAY_AGENT_ETC_DIR}"' EXIT
 
 source "${repo_root}/lib/common.sh"
 source "${repo_root}/lib/network.sh"
-source "${repo_root}/lib/core.sh"
 source "${repo_root}/lib/egress.sh"
-
-xray_agent_xray_supports_safe_happy_eyeballs() {
-    return 0
-}
-
-xray_agent_xray_supports_freedom_final_rules() {
-    return 0
-}
 
 xray_agent_interface_trace_response() {
     case "$1:$2" in
@@ -97,10 +88,40 @@ jq -e '
 outbound="$(xray_agent_egress_outbound_json_for_id warp-auto-out ipv6)"
 jq -e '
   .tag == "warp-auto-ipv6-first"
-  and .settings.domainStrategy == "AsIs"
-  and .settings.finalRules == [{"action":"allow"}]
+  and .settings == {}
+  and .streamSettings.sockopt.domainStrategy == "UseIP"
   and .streamSettings.sockopt.interface == "wg-random"
   and .streamSettings.sockopt.happyEyeballs.prioritizeIPv6 == true
 ' <<<"${outbound}" >/dev/null
+
+outbound="$(xray_agent_egress_outbound_json_for_id native-ipv4-out)"
+jq -e '
+  .sendThrough == "198.51.100.7"
+  and .settings == {}
+  and .streamSettings.sockopt == {interface:"ens9",domainStrategy:"ForceIPv4"}
+' <<<"${outbound}" >/dev/null
+
+outbound="$(xray_agent_egress_outbound_json_for_id warp-ipv6-out)"
+jq -e '
+  .sendThrough == "2606:4700:110::2"
+  and .settings == {}
+  and .streamSettings.sockopt == {interface:"wg-random",domainStrategy:"ForceIPv6"}
+' <<<"${outbound}" >/dev/null
+
+outbound="$(xray_agent_egress_outbound_json_for_id warp-auto-out ipv6 udp)"
+jq -e '
+  .settings == {}
+  and .streamSettings.sockopt == {interface:"wg-random",domainStrategy:"ForceIPv6v4"}
+' <<<"${outbound}" >/dev/null
+
+outbound="$(xray_agent_egress_outbound_json_for_id system-auto-out ipv4)"
+jq -e '
+  .settings == {}
+  and .streamSettings.sockopt.domainStrategy == "UseIP"
+  and .streamSettings.sockopt.happyEyeballs.prioritizeIPv6 == false
+' <<<"${outbound}" >/dev/null
+
+outbound="$(xray_agent_egress_outbound_json_for_id system-auto-out ipv4 udp)"
+jq -e '.settings == {} and .streamSettings.sockopt == {domainStrategy:"ForceIPv4v6"}' <<<"${outbound}" >/dev/null
 
 printf 'egress catalog tests passed\n'

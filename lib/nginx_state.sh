@@ -4,12 +4,8 @@ if [[ -z "${XRAY_AGENT_PROJECT_ROOT:-}" ]]; then
     XRAY_AGENT_PROJECT_ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
-xray_agent_nginx_profile_dir() {
-    printf '%s/nginx\n' "${XRAY_AGENT_PROFILE_DIR:-${XRAY_AGENT_PROJECT_ROOT}/profiles}"
-}
-
 xray_agent_nginx_reverse_proxy_file() {
-    printf '%s/reverse_proxies.custom.json\n' "$(xray_agent_nginx_profile_dir)"
+    printf '%s/state/reverse_proxies.custom.json\n' "${XRAY_AGENT_ETC_DIR}"
 }
 
 xray_agent_nginx_default_reverse_proxy_json() {
@@ -22,105 +18,40 @@ xray_agent_nginx_default_reverse_proxy_json() {
 }
 
 xray_agent_nginx_normalize_reverse_proxy_json() {
-    local domain_name="${domain:-}"
-    jq -c --arg domain "${domain_name}" '
-      def valid_proxy_mode($value):
-        if $value == "on" or $value == "off" or $value == "auto" then $value else "auto" end;
-      def legacy_http_site:
-        if (.site_upstream.enabled == true and ((.site_upstream.url // "") | length > 0)) then
-          [{
-            server_name: (if ($domain | length) > 0 then $domain else "default" end),
-            mode: "http_fallback",
-            upstream: .site_upstream.url,
-            host: (.site_upstream.host // $domain),
-            enabled: true
-          }]
-        else [] end;
-      def legacy_stream_sites:
-        (.legacy_https_backends // [])
-        | map(select(.enabled == true and ((.server_name // "") | length > 0) and ((.target // "") | length > 0))
-          | {
-              server_name: .server_name,
-              mode: "stream_tls",
-              upstream: .target,
-              proxy_protocol: (if (.proxy_protocol_required == true or .proxy_protocol_supported == true) then "supported" else "unknown" end),
-              enabled: true
-            });
-      def normalize_site:
-        if (.mode // "") == "stream_tls" then
-          {
-            server_name: (.server_name // ""),
-            mode: "stream_tls",
-            upstream: (.upstream // .target // ""),
-            proxy_protocol: (if (.proxy_protocol // "") == "supported" then "supported" elif (.proxy_protocol // "") == "unsupported" then "unsupported" else "unknown" end),
-            enabled: (.enabled // true)
-          }
-        else
-          {
-            server_name: (.server_name // (if ($domain | length) > 0 then $domain else "default" end)),
-            mode: "http_fallback",
-            upstream: (.upstream // .url // ""),
-            host: (.host // $domain),
-            enabled: (.enabled // true)
-          }
-        end;
-      ((legacy_http_site + legacy_stream_sites + (.sites // [])) | map(normalize_site)) as $sites
-      | {
-          version: 1,
-          frontdoor: {
-            proxy_protocol: valid_proxy_mode(.frontdoor.proxy_protocol // "auto"),
-            last_reason: (.frontdoor.last_reason // "")
-          },
-          default_upstream: {
-            url: (.default_upstream.url // "https://huggingface.co")
-          },
-          sites: (
-            reduce ($sites[]? | select((.upstream // "") | length > 0)) as $site
-              ({}; .[(($site.mode // "") + "|" + ($site.server_name // ""))] = $site)
-            | [.[]]
-          )
-        }
+    jq -ecs --argjson defaults "$(xray_agent_nginx_default_reverse_proxy_json)" '
+        def nonempty: type == "string" and length > 0;
+        select(length == 1) | .[0]
+        | select(.version == 1 and (.sites | type == "array") and (keys - ($defaults | keys) == []))
+        | $defaults * .
+        | select((.frontdoor.proxy_protocol | IN("auto","on","off")) and (.default_upstream.url | nonempty))
+        | .sites |= map({enabled:true} + .)
+        | select(all(.sites[]; (.server_name | test("^[A-Za-z0-9.-]+$")) and
+            (.upstream | test("[[:space:]|;{}]") | not) and ((.host // "") | test("^[A-Za-z0-9.-]*$"))))
+        | select(all(.sites[];
+            (.enabled | type == "boolean") and (.server_name | nonempty) and (.upstream | nonempty)
+            and (.mode | IN("stream_tls","http_fallback"))))
     '
 }
 
 xray_agent_nginx_reverse_proxy_json() {
     local proxy_file
     proxy_file="$(xray_agent_nginx_reverse_proxy_file)"
-    if [[ -r "${proxy_file}" ]] && jq -e '.version == 1' "${proxy_file}" >/dev/null 2>&1; then
-        xray_agent_nginx_normalize_reverse_proxy_json <"${proxy_file}"
-        return 0
+    if [[ ! -e "${proxy_file}" && ! -L "${proxy_file}" ]]; then
+        xray_agent_nginx_default_reverse_proxy_json
+    elif [[ ! -f "${proxy_file}" || -L "${proxy_file}" ]] || ! xray_agent_nginx_normalize_reverse_proxy_json <"${proxy_file}"; then
+        echoContent red " ---> 无法读取反向代理配置，请检查 ${proxy_file}" >&2
+        return 1
     fi
-    xray_agent_nginx_default_reverse_proxy_json
 }
 
-xray_agent_nginx_save_reverse_proxy_json() {
-    local json_content="$1"
-    local proxy_file proxy_dir
+xray_agent_nginx_save_reverse_proxy_json() (
+    local proxy_file normalized
+    umask 077
     proxy_file="$(xray_agent_nginx_reverse_proxy_file)"
-    proxy_dir="$(dirname "${proxy_file}")"
-    mkdir -p "${proxy_dir}"
-    printf '%s\n' "${json_content}" | xray_agent_nginx_normalize_reverse_proxy_json | jq . >"${proxy_file}"
-    chmod 600 "${proxy_file}" 2>/dev/null || true
-}
-
-xray_agent_nginx_frontdoor_proxy_protocol_config() {
-    xray_agent_nginx_reverse_proxy_json | jq -r '.frontdoor.proxy_protocol // "auto"'
-}
-
-xray_agent_nginx_set_frontdoor_proxy_protocol() {
-    local mode="$1"
-    local reason="${2:-manual}"
-    local updated_json
-    case "${mode}" in
-        on | off | auto) ;;
-        *) return 1 ;;
-    esac
-    updated_json="$(xray_agent_nginx_reverse_proxy_json | jq --arg mode "${mode}" --arg reason "${reason}" '
-      .frontdoor.proxy_protocol = $mode
-      | .frontdoor.last_reason = $reason
-    ')"
-    xray_agent_nginx_save_reverse_proxy_json "${updated_json}"
-}
+    normalized="$(xray_agent_nginx_normalize_reverse_proxy_json <<<"$1")" || return 1
+    mkdir -p "${proxy_file%/*}" || return 1
+    xray_agent_json_write "${proxy_file}" "${normalized}"
+)
 
 xray_agent_nginx_url_host() {
     local upstream_url="$1"
@@ -137,7 +68,7 @@ xray_agent_nginx_active_site_enabled() {
 
 xray_agent_nginx_active_http_site_json() {
     local proxy_json
-    proxy_json="$(xray_agent_nginx_reverse_proxy_json)"
+    proxy_json="$(xray_agent_nginx_reverse_proxy_json)" || return 1
     printf '%s\n' "${proxy_json}" | jq -c --arg domain "${domain:-}" '
       [.sites[]? | select(.enabled == true and .mode == "http_fallback" and ((.upstream // "") | length > 0))] as $sites
       | (($sites | map(select(.server_name == $domain)) | .[0]) // $sites[0] // empty)
@@ -147,7 +78,7 @@ xray_agent_nginx_active_http_site_json() {
 xray_agent_nginx_active_upstream_url() {
     local fallback_url="${1:-https://huggingface.co}"
     local proxy_json active_site
-    proxy_json="$(xray_agent_nginx_reverse_proxy_json)"
+    proxy_json="$(xray_agent_nginx_reverse_proxy_json)" || return 1
     active_site="$(xray_agent_nginx_active_http_site_json)"
     if [[ -n "${active_site}" ]]; then
         printf '%s\n' "${active_site}" | jq -r '.upstream'
@@ -199,7 +130,7 @@ xray_agent_nginx_normalize_display_url() {
 xray_agent_nginx_masquerade_context_json() {
     local fallback_url="${1:-https://huggingface.co}"
     local proxy_json active_site source upstream_url host_header tls_name masquerade_url
-    proxy_json="$(xray_agent_nginx_reverse_proxy_json)"
+    proxy_json="$(xray_agent_nginx_reverse_proxy_json)" || return 1
     active_site="$(xray_agent_nginx_active_http_site_json)"
     if [[ -n "${active_site}" ]]; then
         source="real-site"
@@ -242,7 +173,8 @@ xray_agent_nginx_real_site_masquerade_url() {
 }
 
 xray_agent_nginx_reality_default_host() {
-    xray_agent_nginx_masquerade_context_json | jq -r 'select(.source == "real-site") | .sni // empty'
+    xray_agent_nginx_masquerade_context_json | jq -r --arg own "${domain:-}" '
+        select(.source == "real-site" and (.sni | ascii_downcase) != ($own | ascii_downcase)) | .sni // empty'
 }
 
 xray_agent_nginx_reality_default_target() {
@@ -252,14 +184,8 @@ xray_agent_nginx_reality_default_target() {
     printf '%s:443\n' "${host}"
 }
 
-xray_agent_nginx_legacy_backend_count() {
+xray_agent_nginx_stream_backend_count() {
     xray_agent_nginx_reverse_proxy_json | jq -r '[.sites[]? | select(.enabled == true and .mode == "stream_tls")] | length'
-}
-
-xray_agent_nginx_current_upstream_url() {
-    local nginx_file="${nginxConfigPath}alone.conf"
-    [[ -f "${nginx_file}" ]] || return 0
-    awk '$1 == "proxy_pass" && $2 ~ /^https?:\/\// {gsub(";","",$2); print $2; exit}' "${nginx_file}"
 }
 
 xray_agent_nginx_normalize_upstream_url() {
@@ -272,7 +198,7 @@ xray_agent_nginx_normalize_upstream_url() {
 
 xray_agent_nginx_validate_upstream_url() {
     [[ "$1" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/.*)?$ ]] &&
-        [[ "$1" != *[[:space:]\;\{\}]* ]]
+        [[ "$1" != *[[:space:]\;\{\}\$\\\"\'\#]* ]]
 }
 
 xray_agent_nginx_validate_host_header() {
@@ -280,5 +206,8 @@ xray_agent_nginx_validate_host_header() {
 }
 
 xray_agent_nginx_validate_stream_target() {
-    [[ "$1" =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):[0-9]+$ ]]
+    local host="${1%:*}" port="${1##*:}"
+    [[ "$host" =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])$ && "$1" == *:* && "$port" =~ ^[1-9][0-9]{0,4}$ ]] &&
+        xray_agent_validate_port "$port" || return 1
+    [[ "$port" != 443 || ! "${host,,}" =~ ^(localhost\.?|127\..*|0\.0\.0\.0|\[::1?\])$ ]]
 }

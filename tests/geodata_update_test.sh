@@ -46,6 +46,14 @@ EOF
 cat >"${XRAY_AGENT_ETC_DIR}/xray/xray" <<'EOF'
 #!/usr/bin/env bash
 set -eu
+if [[ "$1" == version ]]; then
+    case "${GEODATA_TEST_MODE}" in
+        old-core) echo "Xray 26.5.9" ;;
+        failed-version) echo "Xray 26.11.9"; exit 1 ;;
+        *) echo "Xray 26.11.9" ;;
+    esac
+    exit 0
+fi
 test "$1" = run
 test "$2" = -test
 test "$3" = -confdir
@@ -71,7 +79,24 @@ export GEODATA_TEST_RUNTIME="${XRAY_AGENT_ETC_DIR}"
 xray_agent_write_geodata_update_helper
 test -s "${XRAY_AGENT_ETC_DIR}/auto_update_geodata.sh"
 
-for mode in download-site-failure download-ip-failure config-failure success; do
+(
+    exec 7<"${XRAY_AGENT_ETC_DIR}"
+    flock -n 7
+    if GEODATA_TEST_MODE=success bash "${XRAY_AGENT_ETC_DIR}/auto_update_geodata.sh"; then
+        echo 'Geodata restarted the service during account change' >&2
+        exit 1
+    fi
+    test ! -e "${XRAY_AGENT_ETC_DIR}/restarts"
+)
+
+mkdir "${XRAY_AGENT_ETC_DIR}/xray/.accounts.pending"
+if GEODATA_TEST_MODE=success bash "${XRAY_AGENT_ETC_DIR}/auto_update_geodata.sh"; then
+    echo 'Geodata restarted with an unresolved account transaction' >&2
+    exit 1
+fi
+test ! -e "${XRAY_AGENT_ETC_DIR}/restarts"
+rmdir "${XRAY_AGENT_ETC_DIR}/xray/.accounts.pending"
+for mode in old-core failed-version download-site-failure download-ip-failure config-failure success; do
     export GEODATA_TEST_MODE="${mode}"
     printf old-site >"${XRAY_AGENT_ETC_DIR}/xray/geosite.dat"
     printf old-ip >"${XRAY_AGENT_ETC_DIR}/xray/geoip.dat"

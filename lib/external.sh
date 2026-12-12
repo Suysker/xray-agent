@@ -52,10 +52,8 @@ xray_agent_external_warp_menu() {
         xray_agent_external_record_warp_interface "${detected_interface}" || true
     fi
     xray_agent_network_summary
-    if declare -F xray_agent_egress_catalog_json >/dev/null 2>&1; then
-        xray_agent_egress_catalog_json | jq -r '.egresses[] | [.id,(if .available then "可用" else "不可用: " + .reason end)] | @tsv'
-    fi
-    if declare -F xray_agent_egress_policy_read >/dev/null 2>&1 && xray_agent_egress_policy_read >/dev/null 2>&1; then
+    xray_agent_egress_catalog_json | jq -r '.egresses[] | [.id,(if .available then "可用" else "不可用: " + .reason end)] | @tsv'
+    if [[ -f "$(xray_agent_egress_policy_path)" ]]; then
         if ! xray_agent_egress_policy_validate_json "$(xray_agent_egress_policy_read)"; then
             echoContent yellow " ---> WARP 状态变化后，当前 Xray 出口策略包含不可用出口；旧配置未自动回退，请从菜单6或8调整"
         fi

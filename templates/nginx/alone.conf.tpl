@@ -1,5 +1,6 @@
 server {
     listen ${NGINX_HTTP_PORT};
+    ${NGINX_HTTP2_DIRECTIVE}
     server_name ${SERVER_NAME};
 
     client_header_timeout ${NGINX_CLIENT_HEADER_TIMEOUT};
@@ -10,7 +11,7 @@ server {
         grpc_pass grpc://${NGINX_XHTTP_GRPC_TARGET};
         grpc_set_header Host ${XRAY_DOLLAR}host;
         grpc_set_header X-Real-IP ${XRAY_DOLLAR}proxy_protocol_addr;
-        grpc_set_header X-Forwarded-For ${XRAY_DOLLAR}proxy_add_x_forwarded_for;
+        grpc_set_header X-Forwarded-For ${XRAY_DOLLAR}proxy_protocol_addr;
         grpc_set_header X-Forwarded-Proto ${XRAY_DOLLAR}scheme;
         grpc_set_header X-Forwarded-Host ${XRAY_DOLLAR}host;
         grpc_set_header X-Forwarded-Port ${XRAY_DOLLAR}server_port;
@@ -30,9 +31,10 @@ server {
         proxy_ssl_server_name on;
         proxy_ssl_name ${UPSTREAM_TLS_NAME};
         proxy_ssl_protocols TLSv1.2 TLSv1.3;
+        ${NGINX_HTTPS_VERIFY}
         proxy_set_header Upgrade ${XRAY_DOLLAR}http_upgrade;
-        proxy_set_header X-Real-IP ${XRAY_DOLLAR}proxy_protocol_addr;
-        proxy_set_header X-Forwarded-For ${XRAY_DOLLAR}proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP "";
+        proxy_set_header X-Forwarded-For "";
         proxy_set_header X-Forwarded-Proto ${XRAY_DOLLAR}scheme;
         proxy_set_header X-Forwarded-Host ${XRAY_DOLLAR}host;
         proxy_set_header X-Forwarded-Port ${XRAY_DOLLAR}server_port;

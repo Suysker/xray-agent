@@ -14,14 +14,15 @@ xray_agent_print_banner() {
     xray_agent_print_inline green "描述:Xray profile 构建脚本"
     showInstallStatus
     xray_agent_blank
+    xray_agent_warn_inbound_safety
     echoContent red "=============================================================="
 }
 
 xray_agent_print_install_menu_items() {
     if xray_agent_tls_suite_installed; then
-        echoContent yellow "1.重新安装TLS套餐(VLESS-TCP/VLESS-WS/VMess-WS/XHTTP/Hysteria2)"
+        echoContent yellow "1.重新安装TLS套餐(VLESS-TCP/XHTTP/Hysteria2)"
     else
-        echoContent yellow "1.安装TLS套餐(VLESS-TCP/VLESS-WS/VMess-WS/XHTTP/Hysteria2)"
+        echoContent yellow "1.安装TLS套餐(VLESS-TCP/XHTTP/Hysteria2)"
     fi
     if xray_agent_reality_suite_installed; then
         echoContent yellow "2.重新安装Reality套餐(VLESS-TCP/XHTTP Reality，可选Hysteria2)"
@@ -82,6 +83,16 @@ xray_agent_render_menu() {
 xray_agent_dispatch_menu_selection() {
     local selected_item="$1"
     case "${selected_item}" in
+        3|4|5|6|7|8|9|10|11|12|13|20)
+            if [[ -e "${ctlPath}" ]]; then
+                xray_agent_require_supported_core || return 1
+            fi
+            if xray_agent_has_retired_inbounds; then
+                echoContent yellow " ---> 请先使用菜单 14 升级并确认迁移 WS/VMess，或用菜单 16 备份。" >&2
+                return 1
+            fi ;;
+    esac
+    case "${selected_item}" in
         1) xray_agent_run_install_profile tls_vision_xhttp ;;
         2) xray_agent_run_install_profile reality_vision_xhttp ;;
         3) manageAccount 1 ;;
@@ -115,7 +126,7 @@ menu() {
     cd "$HOME" || exit
     xray_agent_render_menu
     mkdirTools
-    aliasInstall
+    xray_agent_shortcuts install || echoContent yellow " ---> 快捷方式安装失败，请直接运行 $XRAY_AGENT_ETC_DIR/install.sh"
     read -r -p "请选择:" selected_item
     xray_agent_dispatch_menu_selection "${selected_item}"
 }
@@ -123,8 +134,8 @@ menu() {
 xray_agent_route_args() {
     case "${1:-}" in
         RenewTLS)
-            renewalTLS "all"
-            exit 0
+            renewalTLS all renew unattended </dev/null
+            exit $?
             ;;
         RefreshXrayService)
             xray_agent_refresh_xray_service
@@ -133,11 +144,35 @@ xray_agent_route_args() {
     esac
 }
 
-xray_agent_main() {
+xray_agent_prepare_runtime() {
+    xray_agent_require_account_recovery_clear "${XRAY_AGENT_XRAY_DIR}" || return 1
+    if [[ "${1:-}" == RefreshXrayService ]]; then
+        xray_agent_hysteria2_migrate_hop_state || return 1
+    fi
+    xray_agent_bootstrap_state
+}
+
+xray_agent_main() (
+    local runtime_lock_fd=
     initVar
+    if [[ "${1:-}" == ValidateUpgrade ]]; then
+        xray_agent_require_account_recovery_clear "$2/xray" || return 1
+        xray_agent_validate_upgrade_root "$2"
+        return $?
+    fi
     checkSystem
     checkCPUVendor
-    xray_agent_bootstrap_state
+    mkdir -p -- "${XRAY_AGENT_ETC_DIR}" || return 1
+    xray_agent_runtime_lock -s || return 1
+    if ! xray_agent_prepare_runtime "$@"; then
+        echoContent red " ---> 运行状态初始化失败，已停止常规操作。" >&2
+        [[ $# == 0 ]] || return 1
+        local recovery_item
+        read -r -p "输入 16 进入备份与恢复管理，其他输入退出: " recovery_item || return 1
+        [[ "${recovery_item}" == 16 ]] || return 1
+        xray_agent_backup_menu recovery
+        return $?
+    fi
     xray_agent_route_args "$@"
     menu
-}
+)

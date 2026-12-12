@@ -45,88 +45,91 @@ xray_agent_write_nginx_yum_repo() {
     } | sudo tee /etc/yum.repos.d/nginx.repo >/dev/null 2>&1
 }
 
+xray_agent_nginx_enable_stream_include() (
+    local main="$1" directive="include ${nginxConfigPath}alone.strea[m];" candidate
+    [[ -f "$main" && ! -L "$main" ]] || return 1
+    if grep -Fxq "$directive" "$main"; then return 0; fi
+    candidate="$(mktemp "${main}.XXXXXX")" || return 1
+    trap 'rm -f -- "$candidate"' EXIT
+    cp -p -- "$main" "$candidate" || return 1
+    printf '\n%s\n' "$directive" >>"$candidate" || return 1
+    nginx -t -c "$candidate" && mv -fT -- "$candidate" "$main"
+)
+
+xray_agent_nginx_disable_package_site() {
+    local root="$1" site
+    for site in "$root/conf.d/default.conf" "$root/sites-enabled/default"; do
+        [[ -e "$site" || -L "$site" ]] || continue
+        if [[ "$site" == */sites-enabled/default ]]; then
+            [[ -L "$site" && "$(readlink -f "$site")" == "$root/sites-available/default" ]] || return 1
+            unlink "$site" || return 1
+        else
+            [[ -f "$site" && ! -L "$site" && ! -e "$site.disabled" && ! -L "$site.disabled" ]] || return 1
+            mv -T -- "$site" "$site.disabled" || return 1
+        fi
+    done
+}
+
 installNginxTools() {
-    if [[ "${release}" == "debian" ]]; then
-        sudo apt install gnupg2 ca-certificates lsb-release -y >/dev/null 2>&1
-        xray_agent_write_nginx_apt_source "debian" "$(lsb_release -cs)"
-        xray_agent_write_nginx_apt_preferences
-        curl -o /tmp/nginx_signing.key https://nginx.org/keys/nginx_signing.key >/dev/null 2>&1
-        sudo mv /tmp/nginx_signing.key /etc/apt/trusted.gpg.d/nginx_signing.asc
-        sudo apt update >/dev/null 2>&1
-    elif [[ "${release}" == "ubuntu" ]]; then
-        sudo apt install gnupg2 ca-certificates lsb-release -y >/dev/null 2>&1
-        xray_agent_write_nginx_apt_source "ubuntu" "$(lsb_release -cs)"
-        xray_agent_write_nginx_apt_preferences
-        curl -o /tmp/nginx_signing.key https://nginx.org/keys/nginx_signing.key >/dev/null 2>&1
-        sudo mv /tmp/nginx_signing.key /etc/apt/trusted.gpg.d/nginx_signing.asc
-        sudo apt update >/dev/null 2>&1
-    elif [[ "${release}" == "centos" ]]; then
-        ${installType} yum-utils >/dev/null 2>&1
-        xray_agent_write_nginx_yum_repo
-        sudo yum-config-manager --enable nginx-mainline >/dev/null 2>&1
+    local attempt existing
+    if [[ "$nginxConfigPath" != /etc/nginx/conf.d/ || -e /etc/nginx || -L /etc/nginx ]] ||
+        ! xray_agent_nginx_require_control; then
+        echoContent red " ---> 仅在没有既有 Nginx 配置时自动安装。" >&2
+        return 1
     fi
-    ${installType} nginx >/dev/null 2>&1
-    systemctl daemon-reload
+    for existing in /etc/apt/sources.list.d/nginx.list /etc/apt/preferences.d/99nginx /etc/apt/trusted.gpg.d/nginx_signing.asc /etc/yum.repos.d/nginx.repo; do
+        if [[ -e "$existing" || -L "$existing" ]]; then
+            echoContent red " ---> 已有软件源配置 $existing，请自行安装 Nginx，不会覆盖。" >&2
+            return 1
+        fi
+    done
+    if [[ "$release" == debian || "$release" == ubuntu ]]; then
+        sudo apt install gnupg2 ca-certificates lsb-release -y || return 1
+        xray_agent_write_nginx_apt_source "$release" "$(lsb_release -cs)" || return 1
+        xray_agent_write_nginx_apt_preferences || return 1
+        curl -fsS -o /etc/apt/trusted.gpg.d/nginx_signing.asc https://nginx.org/keys/nginx_signing.key || return 1
+        sudo apt update || return 1
+    elif [[ "${release}" == "centos" ]]; then
+        ${installType} yum-utils || return 1
+        xray_agent_write_nginx_yum_repo || return 1
+        sudo yum-config-manager --enable nginx-mainline || return 1
+    fi
+    xray_agent_nginx_require_control || return 1
+    nginx_touched=true
+    ${installType} nginx || return 1
+    xray_agent_nginx_disable_package_site /etc/nginx || return 1
+    xray_agent_nginx_enable_stream_include /etc/nginx/nginx.conf || return 1
+    systemctl daemon-reload || return 1
+    if systemctl is-active --quiet nginx.service; then
+        systemctl reload nginx.service || return 1
+        for attempt in {1..30}; do
+            xray_agent_tcp_port_free 80 && break
+            sleep .1
+        done
+    fi
     systemctl enable nginx
-}
-
-xray_agent_install_context_needs_nginx() {
-    case "${XRAY_AGENT_INSTALL_PROFILE_ENTRY:-}" in
-        xrayCoreInstall)
-            return 0
-            ;;
-        xrayCoreInstall_Reality)
-            return 1
-            ;;
-        "")
-            return 0
-            ;;
-    esac
-    return 0
-}
-
-xray_agent_install_context_needs_cert_tools() {
-    case "${XRAY_AGENT_INSTALL_PROFILE_ENTRY:-}" in
-        xrayCoreInstall)
-            return 0
-            ;;
-        xrayCoreInstall_Reality)
-            return 1
-            ;;
-        "")
-            return 0
-            ;;
-    esac
-    return 0
 }
 
 xray_agent_ensure_nginx_tools() {
     if ! command -v nginx >/dev/null 2>&1; then
         installNginxTools
     else
-        nginxVersion=$(nginx -v 2>&1)
-        nginxVersion=$(echo "${nginxVersion}" | awk -F "[n][g][i][n][x][/]" '{print $2}' | awk -F "[.]" '{print $2}')
-        if [[ ${nginxVersion} -lt 14 ]]; then
-            if xray_agent_confirm_danger "读取到当前的Nginx版本不支持gRPC，会导致安装失败，是否卸载Nginx后重新安装？"; then
-                ${removeType} nginx >/dev/null 2>&1
-                installNginxTools >/dev/null 2>&1
-            else
-                echoContent yellow " ---> 已取消"
-                exit 0
-            fi
+        local version
+        version="$(nginx -v 2>&1)" || return 1
+        if [[ ! "$version" =~ nginx/([0-9]+\.[0-9]+\.[0-9]+) ]] || ! xray_agent_version_ge "${BASH_REMATCH[1]}" 1.14.0; then
+            echoContent red " ---> 无法确认现有 Nginx 支持 gRPC，请自行检查或升级，不会卸载已有服务。" >&2
+            return 1
         fi
     fi
 }
 
 xray_agent_ensure_acme_tools() {
-    mkdir -p "${XRAY_AGENT_TLS_DIR}"
-    if [[ ! -d "$HOME/.acme.sh" ]] || [[ -d "$HOME/.acme.sh" && -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-        curl -s https://get.acme.sh | sh >"${XRAY_AGENT_TLS_DIR}/acme.log" 2>&1
-        sudo "$HOME/.acme.sh/acme.sh" --upgrade --auto-upgrade
-        if [[ ! -d "$HOME/.acme.sh" ]] || [[ -z $(find "$HOME/.acme.sh/acme.sh") ]]; then
-            tail -n 100 "${XRAY_AGENT_TLS_DIR}/acme.log"
-            exit 0
-        fi
+    [[ ! -x "$HOME/.acme.sh/acme.sh" ]] || return 0
+    mkdir -p "${XRAY_AGENT_TLS_DIR}" || return 1
+    if ! (set -o pipefail; curl -fsSL https://get.acme.sh | sh -s -- --no-cron) >>"${XRAY_AGENT_TLS_DIR}/acme.log" 2>&1 ||
+        [[ ! -x "$HOME/.acme.sh/acme.sh" ]]; then
+        echoContent red " ---> acme.sh 安装失败，请检查 ${XRAY_AGENT_TLS_DIR}/acme.log" >&2
+        return 1
     fi
 }
 
@@ -134,22 +137,15 @@ installTools() {
     xray_agent_blank
     echoContent skyBlue "进度  $1/${totalProgress} : 安装工具"
     mkdirTools
-    if [[ "${release}" == "ubuntu" ]]; then
-        dpkg --configure -a
-    fi
-    if pgrep -f "apt" >/dev/null 2>&1; then
-        pgrep -f apt | xargs kill -9
-    fi
-    echoContent green " ---> 检查、安装更新【新机器会很慢，如长时间无反应，请手动停止后重新执行】"
-    ${upgrade} >/etc/xray-agent/install.log 2>&1
-    if [[ -n "${updateReleaseInfoChange}" ]] && grep -q "changed" "/etc/xray-agent/install.log"; then
-        ${updateReleaseInfoChange} >/dev/null 2>&1
+    echoContent green " ---> 刷新软件源索引"
+    if ! ${upgrade} >/etc/xray-agent/install.log 2>&1; then
+        echoContent red " ---> 刷新失败，请检查包管理器和 /etc/xray-agent/install.log" >&2
+        return 1
     fi
     if [[ "${release}" == "centos" ]]; then
-        rm -rf /var/run/yum.pid
-        ${installType} epel-release >/dev/null 2>&1
+        ${installType} epel-release >/dev/null 2>&1 || return 1
     fi
-    declare -a tools=("wget" "curl" "unzip" "tar" "cron" "jq" "ld" "lsb_release" "sudo" "lsof" "dig" "ip" "iptables" "ip6tables")
+    declare -a tools=("wget" "curl" "openssl" "socat" "unzip" "tar" "cron" "jq" "ld" "lsb_release" "sudo" "lsof" "dig" "ip" "iptables" "ip6tables")
     for tool in "${tools[@]}"; do
         if ! command -v "${tool}" >/dev/null 2>&1; then
             if [[ "${tool}" == "cron" ]]; then
@@ -178,12 +174,12 @@ installTools() {
                 ${installType} iptables >/dev/null 2>&1
             else
                 ${installType} "${tool}" >/dev/null 2>&1
-            fi
+            fi || { echoContent red " ---> 安装依赖失败：$tool" >&2; return 1; }
         fi
     done
 
-    if xray_agent_install_context_needs_nginx; then
-        xray_agent_ensure_nginx_tools
+    if ! xray_agent_install_profile_has_protocol vless_reality_tcp; then
+        xray_agent_ensure_nginx_tools || return 1
     else
         echoContent yellow " ---> 当前安装 profile 不需要 Nginx，跳过 Nginx 安装/版本检查"
     fi
@@ -203,81 +199,63 @@ installTools() {
         fi
     fi
 
-    if xray_agent_install_context_needs_cert_tools; then
-        xray_agent_ensure_acme_tools
-    else
-        echoContent yellow " ---> 当前安装 profile 不需要 TLS 证书，跳过 acme.sh 安装/升级"
-    fi
+    command -v openssl >/dev/null
 }
 
-xray_agent_firewall_comment() {
-    echo "xray-agent"
-}
-
-checkFirewalldAllowPort() {
-    local port="$1"
-    local type="${2:-tcp}"
-    if firewall-cmd --list-ports --permanent | grep -qw "${port}/${type}"; then
-        echoContent green " ---> $1端口开放成功"
-    else
-        echoContent red " ---> $1端口开放失败"
-        exit 0
-    fi
-}
-
-checkUFWAllowPort() {
-    local port="$1"
-    local type="${2:-tcp}"
-    if ufw status | grep -q "${port}/${type}"; then
-        echoContent green " ---> $1端口开放成功"
-    else
-        echoContent red " ---> $1端口开放失败"
-        exit 0
-    fi
+xray_agent_iptables_rule() {
+    local action="$1" tool="$2" table="$3" status
+    shift 3
+    while true; do
+        if "$tool" -t "$table" -C "$@" 2>/dev/null; then
+            [[ "$action" == remove ]] || return 0
+            "$tool" -t "$table" -D "$@" || return 1
+        else
+            status=$?
+            [[ "$status" == 1 ]] || return "$status"
+            break
+        fi
+    done
+    case "$action" in
+        check) return 1 ;;
+        apply) "$tool" -t "$table" -I "$@" ;;
+        remove) return 0 ;;
+    esac
 }
 
 allowPort() {
-    local port="$1"
-    local type="${2:-tcp}"
-    if systemctl status netfilter-persistent 2>/dev/null | grep -q "active (exited)"; then
-        local update_firewall_status=
-        if command -v iptables >/dev/null 2>&1 && ! iptables -L INPUT -n 2>/dev/null | grep -q "${type}.*dpt:${port}"; then
-            update_firewall_status=true
-            iptables -I INPUT -p "${type}" --dport "${port}" -m comment --comment "allow ${port}($(xray_agent_firewall_comment))" -j ACCEPT
-        fi
-        if command -v ip6tables >/dev/null 2>&1 && ! ip6tables -L INPUT -n 2>/dev/null | grep -q "${type}.*dpt:${port}"; then
-            update_firewall_status=true
-            ip6tables -I INPUT -p "${type}" --dport "${port}" -m comment --comment "allow ${port}($(xray_agent_firewall_comment))" -j ACCEPT
-        fi
-        if [[ "${update_firewall_status}" == "true" ]]; then
-            netfilter-persistent save
-        fi
-    elif systemctl status ufw 2>/dev/null | grep -q "active (exited)"; then
-        if ufw status | grep -q "Status: active" && ! ufw status | grep -q "${port}/${type}"; then
-            sudo ufw allow "${port}/${type}"
-            checkUFWAllowPort "${port}" "${type}"
-        elif ! ufw status | grep -q "Status: active"; then
+    local port="$1" type="${2:-tcp}" tool status mode found=false
+    local -a options
+    if systemctl is-active --quiet netfilter-persistent; then
+        for tool in iptables ip6tables; do
+            command -v "$tool" >/dev/null || continue
+            found=true
+            xray_agent_iptables_rule apply "$tool" filter INPUT -p "$type" --dport "${port/-/:}" \
+                -m comment --comment "allow $port(xray-agent)" -j ACCEPT || return 1
+        done
+        [[ "$found" == true ]] || return 1
+        netfilter-persistent save
+    elif systemctl is-active --quiet ufw; then
+        status="$(LC_ALL=C ufw status)" || return 1
+        if [[ "$status" == 'Status: inactive' ]]; then
             echoContent yellow " ---> UFW未启用，跳过防火墙放行"
+            return 0
         fi
-    elif systemctl status firewalld 2>/dev/null | grep -q "active (running)"; then
-        local update_firewall_status=
-        if ! firewall-cmd --list-ports --permanent | grep -qw "${port}/${type}"; then
-            update_firewall_status=true
-            firewall-cmd --zone=public --add-port="${port}/${type}" --permanent
-        fi
-        if [[ "${update_firewall_status}" == "true" ]]; then
-            firewall-cmd --reload
-            checkFirewalldAllowPort "${port}" "${type}"
-        fi
+        [[ "$status" == 'Status: active'* ]] || return 1
+        ufw allow "${port/-/:}/$type"
+    elif systemctl is-active --quiet firewalld; then
+        for mode in permanent runtime; do
+            options=(--zone=public)
+            if [[ "$mode" == permanent ]]; then options+=(--permanent); fi
+            if firewall-cmd "${options[@]}" --query-port="$port/$type" >/dev/null; then
+                continue
+            else
+                [[ $? == 1 ]] || return 1
+            fi
+            firewall-cmd "${options[@]}" --add-port="$port/$type" || return 1
+        done
     else
-        echoContent yellow " ---> 未检测到已启用防火墙，跳过${port}/${type}放行"
+        echoContent yellow " ---> 未检测到已启用防火墙，跳过$port/$type 放行"
     fi
-}
-
-xray_agent_allow_port_safe() {
-    local port="$1"
-    local protocol="${2:-tcp}"
-    allowPort "${port}" "${protocol}"
 }
 
 xray_agent_xray_service_main_pid() {
@@ -400,100 +378,91 @@ xray_agent_lsof_port_rows() {
     '
 }
 
-checkPort() {
-    local port="$1"
-    local command_name pid user blocked_owner xray_owner
+xray_agent_port_owner() {
+    local protocol="$1" port="$2" command_name pid user owner=
+    if [[ "$protocol" == TCP ]] && xray_agent_tcp_port_free "$port"; then
+        printf '空闲\n'
+        return 0
+    fi
     while IFS='|' read -r command_name pid user; do
-        [[ -n "${command_name}${pid}" ]] || continue
-        if xray_agent_process_is_xray "${command_name}" "${pid}"; then
-            xray_owner="$(xray_agent_port_owner_label "${command_name:-xray}" "${pid}" "${user}")"
-            continue
+        [[ -n "$command_name$pid" ]] || continue
+        if ! xray_agent_process_is_xray "$command_name" "$pid"; then
+            xray_agent_port_owner_label "$command_name" "$pid" "$user"
+            return
         fi
-        blocked_owner="$(xray_agent_port_owner_label "${command_name}" "${pid}" "${user}")"
-        break
-    done < <(xray_agent_lsof_port_rows TCP "${port}")
-
-    if [[ -n "${blocked_owner}" ]]; then
-        xray_agent_blank
-        if [[ "${port}" == "443" ]]; then
-            echoContent red " ---> TCP/443 当前由 ${blocked_owner} 占用，不会静默覆盖现有前端/网站。"
-            echoContent yellow " ---> 请先迁移现有网站到本机后端地址后注册到网站/反代管理，或为 Xray 选择非 443 后端端口。"
-            if declare -F xray_agent_nginx_print_proxy_protocol_preflight >/dev/null 2>&1; then
-                xray_agent_nginx_print_proxy_protocol_preflight
-            fi
-        fi
-        xray_agent_error " ---> ${port}端口被占用，请手动关闭后安装"
+        owner="xray/$pid"
+    done < <(xray_agent_lsof_port_rows "$protocol" "$port")
+    if [[ -n "$owner" ]]; then
+        printf '%s\n' "$owner"
+    elif [[ "$protocol" == TCP ]] || ! command -v lsof >/dev/null; then
+        printf '未检测或已占用\n'
+    else
+        printf '空闲\n'
     fi
-    if [[ -n "${xray_owner}" ]]; then
-        echoContent yellow " ---> TCP ${port}端口当前由 Xray 占用，可继续复用"
-    fi
-}
-
-checkUDPPort() {
-    local port="$1"
-    local command_name pid user blocked_owner xray_owner
-    while IFS='|' read -r command_name pid user; do
-        [[ -n "${command_name}${pid}" ]] || continue
-        if xray_agent_process_is_xray "${command_name}" "${pid}"; then
-            xray_owner="$(xray_agent_port_owner_label "${command_name:-xray}" "${pid}" "${user}")"
-            continue
-        fi
-        blocked_owner="$(xray_agent_port_owner_label "${command_name}" "${pid}" "${user}")"
-        break
-    done < <(xray_agent_lsof_port_rows UDP "${port}")
-
-    if [[ -n "${blocked_owner}" ]]; then
-        xray_agent_blank
-        xray_agent_error " ---> UDP ${port}端口被 ${blocked_owner} 占用，请手动关闭后安装"
-    fi
-    if [[ -n "${xray_owner}" ]]; then
-        echoContent yellow " ---> UDP ${port}端口当前由 Xray 占用，可继续复用"
-    fi
-}
-
-xray_agent_tcp_port_reusable_for_xray() {
-    local label="$1"
-    local port="$2"
-    xray_agent_validate_reuse_tcp_port "${label}" "${port}" "xray-backend" || true
-    xray_agent_print_reuse_check_result "${label}端口" "TCP/${port}" "$(xray_agent_reuse_status)" "$(xray_agent_reuse_reason)"
-    xray_agent_reuse_can_prompt
 }
 
 xray_agent_validate_reuse_tcp_port() {
-    local label="$1"
-    local port="$2"
-    local expected_role="${3:-xray-backend}"
-    local owner
-
-    if ! xray_agent_validate_port "${port}"; then
-        xray_agent_reuse_result block "${label}端口不合法"
+    local label="$1" port="$2" owner
+    if ! xray_agent_validate_port "$port"; then
+        xray_agent_reuse_result block "$label 端口不合法"
         return 1
     fi
-
-    owner="$(xray_agent_port_owner TCP "${port}" 2>/dev/null || printf '未检测')"
-    echoContent yellow " ---> ${label}端口owner: TCP/${port}=${owner}"
-    case "${owner}" in
-        空闲 | xray/* | Xray/*)
-            xray_agent_reuse_result ok "端口空闲或由 Xray 占用，可继续复用"
-            return 0
-            ;;
-        未检测*)
-            xray_agent_reuse_result warn "无法确认端口 owner，后续仍会做监听检查"
-            return 0
-            ;;
-        nginx/* | Nginx/*)
-            if [[ "${expected_role}" == "frontdoor" ]]; then
-                xray_agent_reuse_result ok "端口由预期 Nginx 前置占用"
-                return 0
-            fi
-            xray_agent_reuse_result block "端口由 Nginx 前置占用，不能作为 Xray 后端复用"
-            return 1
-            ;;
+    if ! owner="$(xray_agent_port_owner TCP "$port")"; then
+        xray_agent_reuse_result block "TCP/$port：无法确认监听状态"
+        return 1
+    fi
+    case "$owner" in
+        空闲) xray_agent_reuse_result ok "TCP/$port：$owner，可继续复用" ;;
         *)
-            xray_agent_reuse_result block "端口被非预期进程占用: ${owner}"
-            return 1
-            ;;
+            xray_agent_reuse_result block "TCP/$port：$owner，请选择其他空闲端口"
+            return 1 ;;
     esac
+}
+
+checkPort() {
+    local candidate="$1" label="${2:-Xray}" reserved="${3:-}" default_port="${4:-8443}" choice
+    while true; do
+        if [[ -z "$candidate" ]]; then
+            read -r -p "$label 端口[回车使用 $default_port，0 取消]:" candidate || return 1
+            candidate="${candidate:-$default_port}"
+        fi
+        [[ "$candidate" != 0 ]] || return 1
+        if [[ "$candidate" == "$reserved" || ( "$reuse443" == y && "$candidate" == 443 ) ]]; then
+            echoContent yellow " ---> TCP/$candidate 已分配给另一个入口，请选择不同端口。" >&2
+        elif xray_agent_validate_reuse_tcp_port "$label" "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        else
+            echoContent yellow " ---> $(xray_agent_reuse_reason)" >&2
+            if [[ "$candidate" == 443 ]]; then
+                echoContent yellow "1.保留网站，改用其他端口   2.自行迁移网站后复检 443   0.取消（默认）" >&2
+                read -r -p "请选择:" choice || return 1
+                case "$choice" in
+                    1) default_port=8443 ;;
+                    2) continue ;;
+                    *) return 1 ;;
+                esac
+            fi
+        fi
+        candidate=
+    done
+}
+
+checkUDPPort() {
+    local owner
+    owner="$(xray_agent_port_owner UDP "$1")" || return 1
+    case "$owner" in
+        空闲) ;;
+        xray/*) echoContent yellow " ---> UDP $1 端口当前由 Xray 占用，可继续复用" ;;
+        *) xray_agent_error " ---> UDP $1 端口：$owner，请检查监听状态" ;;
+    esac
+}
+
+xray_agent_tcp_port_reusable_for_xray() {
+    local status=0
+    xray_agent_validate_reuse_tcp_port "$1" "$2" || status=$?
+    xray_agent_print_reuse_check_result "$1端口" "TCP/$2"
+    return "$status"
 }
 
 xray_agent_default_backend_port_for_label() {
@@ -504,65 +473,9 @@ xray_agent_default_backend_port_for_label() {
     esac
 }
 
-xray_agent_other_suite_uses_public_443() {
-    case "$1" in
-        Vision)
-            xray_agent_reality_suite_installed && [[ "${RealityPort:-}" == "443" ]] && ! xray_agent_nginx_frontdoor_enabled
-            ;;
-        Reality)
-            xray_agent_tls_suite_installed && [[ "${Port:-}" == "443" ]] && ! xray_agent_nginx_frontdoor_enabled
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
-xray_agent_force_shared_frontdoor() {
-    local label="$1"
-    xray_agent_other_suite_uses_public_443 "${label}" || return 1
-    echoContent yellow " ---> 检测到另一个套餐已使用公网 TCP/443。"
-    echoContent yellow " ---> TLS 与 Reality 同时安装时强制使用 Nginx stream 共用公网443。"
-    echoContent yellow " ---> Reality/XHTTP 本身不需要 Nginx；这里仅用于两个套餐共用公网443。"
-    reuse443="y"
-    XRAY_AGENT_INSTALL_STREAM_ONLY=true
-    XRAY_AGENT_FORCE_SHARED_FRONTDOOR=true
-    return 0
-}
-
-xray_agent_prepare_existing_suite_backend_for_frontdoor() {
-    local current_label="$1"
-    [[ "${reuse443}" == "y" ]] || return 0
-    [[ "${XRAY_AGENT_SHARED_FRONTDOOR_PORT_PREPARED:-}" != "true" ]] || return 0
-    XRAY_AGENT_SHARED_FRONTDOOR_PORT_PREPARED=true
-    case "${current_label}" in
-        Vision)
-            if [[ "${RealityPort:-}" == "443" ]]; then
-                customPortFunction "Reality"
-            fi
-            ;;
-        Reality)
-            if [[ "${Port:-}" == "443" ]]; then
-                customPortFunction "Vision"
-            fi
-            ;;
-    esac
-}
-
-handleNginx() {
-    if [[ -z $(pgrep -f "nginx") ]] && [[ "$1" == "start" ]]; then
-        systemctl start nginx 2>/etc/xray-agent/nginx_error.log
-        sleep 0.5
-        if [[ -z $(pgrep -f nginx) ]]; then
-            xray_agent_error " ---> Nginx启动失败"
-        fi
-    elif [[ -n $(pgrep -f "nginx") ]] && [[ "$1" == "stop" ]]; then
-        systemctl stop nginx
-        sleep 0.5
-        if [[ -n $(pgrep -f "nginx") ]]; then
-            pgrep -f "nginx" | xargs kill -9
-        fi
-    fi
+xray_agent_prompt_port_retry() {
+    local choice
+    read -r -p "自行释放 TCP/$1 后输入 1 复检，其他输入取消:" choice && [[ "$choice" == 1 ]]
 }
 
 handleXray() {
@@ -585,23 +498,24 @@ handleXray() {
 xray_agent_render_xray_service_file() {
     export XRAY_SERVICE_EXEC_START_PRE=
     export XRAY_SERVICE_EXEC_START="${ctlPath:-${XRAY_AGENT_XRAY_BINARY}} run -confdir /etc/xray-agent/xray/conf"
-    readConfigHostPathUUID 2>/dev/null || true
-    if [[ -n "${Hysteria2HopPorts:-}" ]] &&
-        declare -F xray_agent_hysteria2_port_spec_valid >/dev/null 2>&1 &&
-        xray_agent_hysteria2_port_spec_valid "${Hysteria2HopPorts}"; then
+    local Hysteria2HopPorts Hysteria2HopInterval
+    xray_agent_hysteria2_load_hop_state || return 1
+    if [[ -n "${Hysteria2HopPorts}" ]]; then
         XRAY_SERVICE_EXEC_START_PRE="ExecStartPre=-/usr/bin/env bash /etc/xray-agent/lib/hysteria2-check.sh"
     fi
-    xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/systemd/xray.service.tpl" /etc/systemd/system/xray.service
+    local unit="${XRAY_AGENT_SERVICE_FILE:-/etc/systemd/system/xray.service}"
+    xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/systemd/xray.service.tpl" "${unit}.new" || return 1
+    mv -fT -- "${unit}.new" "${unit}" || return 1
     systemctl daemon-reload
 }
 
 xray_agent_refresh_xray_service() {
     if [[ -n $(find /bin /usr/bin -name "systemctl") ]]; then
-        if [[ ! -f /etc/systemd/system/xray.service ]]; then
+        if [[ ! -f "${XRAY_AGENT_SERVICE_FILE:-/etc/systemd/system/xray.service}" ]]; then
             echoContent yellow " ---> xray.service 不存在，跳过刷新"
             return 0
         fi
-        xray_agent_render_xray_service_file
+        xray_agent_render_xray_service_file || return 1
         echoContent green " ---> xray.service 已刷新"
     fi
 }
@@ -610,128 +524,104 @@ installXrayService() {
     xray_agent_blank
     echoContent skyBlue "进度  $1/${totalProgress} : 配置Xray开机自启"
     if [[ -n $(find /bin /usr/bin -name "systemctl") ]]; then
-        rm -rf /etc/systemd/system/xray.service
-        xray_agent_render_xray_service_file
+        xray_agent_render_xray_service_file || return 1
         systemctl enable xray.service
     fi
 }
 
 customPortFunction() {
-    local port historyCustomPortStatus default_port disallow_443="false"
-    if [[ "$1" == "Vision" ]]; then
-        port="${Port}"
-    elif [[ "$1" == "Reality" ]]; then
-        port="${RealityPort}"
-    fi
-    default_port="443"
-
-    if [[ "${reuse443}" != "y" ]] && xray_agent_other_suite_uses_public_443 "$1"; then
-        if xray_agent_force_shared_frontdoor "$1"; then
-            :
-        else
-            disallow_443="true"
-            default_port="$(xray_agent_default_backend_port_for_label "$1")"
-        fi
+    local label="$1" port other_port other_label default_port=443 extra_file
+    if [[ "$label" == Vision ]]; then
+        port="$Port"
+        other_label=Reality
+        other_port="$RealityPort"
+    else
+        port="$RealityPort"
+        other_label=Vision
+        other_port="$Port"
     fi
 
-    if [[ "${reuse443}" == "y" ]]; then
-        disallow_443="true"
-        default_port="$(xray_agent_default_backend_port_for_label "$1")"
-        xray_agent_prepare_existing_suite_backend_for_frontdoor "$1"
-    fi
-
-    if [[ -n "${port}" ]]; then
-        echoContent yellow " ---> 检测到上次安装时的${1}端口: ${port}"
-        if [[ "${disallow_443}" == "true" && "${port}" == "443" ]]; then
-            echoContent yellow " ---> 当前场景下 ${1} 后端不能继续监听443"
-            if xray_agent_tcp_port_reusable_for_xray "${1}" "${default_port}"; then
-                port="${default_port}"
-                historyCustomPortStatus="y"
-                echoContent yellow " ---> ${1}后端端口自动切换为: ${port}"
-            else
-                port=
-                historyCustomPortStatus="n"
-            fi
-        elif xray_agent_tcp_port_reusable_for_xray "${1}" "${port}"; then
-            if xray_agent_prompt_yes_no "是否继续使用该${1}端口？" "y"; then
-                historyCustomPortStatus="y"
-                xray_agent_blank
-                echoContent yellow " ---> ${1}端口: ${port}"
-            else
-                historyCustomPortStatus="n"
+    if [[ -n "$other_port" && -z "$reuse443" ]]; then
+        echoContent yellow " ---> $other_label 当前使用 TCP/$other_port。可保留独立端口，或将两个套餐改为 Nginx 分流、共用公网 443。"
+        if xray_agent_confirm_danger "是否改用 Nginx 共用 TCP/443（会改变现有入口）？"; then
+            reuse443=y
+            if [[ "$other_port" == 443 ]]; then
+                customPortFunction "$other_label" || return 1
+                if [[ "$other_label" == Vision ]]; then other_port="$Port"; else other_port="$RealityPort"; fi
             fi
         else
-            echoContent red " ---> 上次${1}端口当前不可用，请重新选择"
-            historyCustomPortStatus="n"
+            reuse443=n
         fi
     fi
 
-    if [[ -z "${port}" && "${disallow_443}" == "true" ]]; then
-        if xray_agent_tcp_port_reusable_for_xray "${1}" "${default_port}"; then
-            port="${default_port}"
-            historyCustomPortStatus="y"
-            echoContent yellow " ---> ${1}后端端口自动使用: ${port}"
-        else
-            historyCustomPortStatus="n"
+    if [[ "$reuse443" == y ]]; then
+        default_port="$(xray_agent_default_backend_port_for_label "$label")"
+    elif [[ "$other_port" == 443 ]]; then
+        default_port=8443
+    fi
+    if [[ "$reuse443" == y && ( -z "$port" || "$port" == 443 ) ]]; then
+        port="$default_port"
+        echoContent yellow " ---> $label 使用本机后端端口 $port"
+    elif [[ -n "$port" ]]; then
+        if xray_agent_tcp_port_reusable_for_xray "$label" "$port"; then
+            xray_agent_prompt_yes_no "是否继续使用该${label}端口？" y || port=
+        elif [[ "$port" != 443 ]]; then
+            port=
         fi
     fi
-
-    if [[ "${historyCustomPortStatus}" == "n" || -z "${port}" ]]; then
-        echoContent yellow "${1}请输入自定义端口[例: 2083]，[回车]使用${default_port}"
-        read -r -p "端口:" port
-        if [[ -n "${port}" ]]; then
-            if xray_agent_validate_port "${port}"; then
-                if [[ "${disallow_443}" == "true" && "${port}" == "443" ]]; then
-                    xray_agent_error " ---> 当前场景下不允许 ${1} 后端使用端口 443"
-                fi
-                checkPort "${port}"
-            else
-                xray_agent_error " ---> ${1}端口输入错误"
-            fi
-        else
-            port="${default_port}"
-            checkPort "${port}"
-        fi
+    port="$(checkPort "$port" "$label" "$other_port" "$default_port")" || return 1
+    if [[ "$port" != 443 && -z "$reuse443" ]] && ! xray_agent_tcp_port_free 443; then
+        reuse443=n
     fi
-
-    checkPort "${port}"
-    allowPort "${port}"
+    allowPort "$port" || return 1
 
     if [[ "$1" == "Vision" ]]; then
         Port="${port}"
-        if [[ -f "${configPath}${frontingType}.json" ]]; then
-            xray_agent_json_update_file "${configPath}${frontingType}.json" ".inbounds[0].port = ${port}"
+        if xray_agent_tls_suite_installed; then
+            xray_agent_json_update_file "$(xray_agent_tls_inbound_file)" ".inbounds[0].port = ${port}" || return 1
         fi
-        if [[ "${historyCustomPortStatus}" == "n" ]]; then
-            find "${configPath}" -maxdepth 1 -type f -name "02_dokodemodoor_inbounds_*.json" -delete
-        fi
+        while IFS= read -r extra_file; do
+            xray_agent_json_update_file "${extra_file}" '.inbounds[0].settings.port=$port' --argjson port "${Port}" || return 1
+        done < <(xray_agent_extra_port_files)
     elif [[ "$1" == "Reality" ]]; then
         RealityPort="${port}"
-        if [[ -f "${configPath}${RealityfrontingType}.json" ]]; then
-            xray_agent_json_update_file "${configPath}${RealityfrontingType}.json" ".inbounds[0].port = ${port}"
+        if xray_agent_reality_suite_installed; then
+            xray_agent_json_update_file "$(xray_agent_reality_inbound_file)" ".inbounds[0].port = ${port}" || return 1
         fi
     fi
 }
 
-installCronTLS() {
-    if [[ -f "/etc/xray-agent/install.sh" ]]; then
-        crontab -l >/etc/xray-agent/backup_crontab.cron
-        historyCrontab=$(sed '/install.sh/d;/acme.sh/d' /etc/xray-agent/backup_crontab.cron)
-        echo "${historyCrontab}" >/etc/xray-agent/backup_crontab.cron
-        xray_agent_tls_renew_cron_line >>/etc/xray-agent/backup_crontab.cron
-        printf '\n' >>/etc/xray-agent/backup_crontab.cron
-        crontab /etc/xray-agent/backup_crontab.cron
-    else
-        crontab -l | grep -v 'install.sh RenewTLS' | crontab -
+xray_agent_update_cron() (
+    local action="$1" current updated
+    shift
+    if ! current="$(LC_ALL=C crontab -l 2>&1)"; then
+        [[ "$current" == 'no crontab for '* ]] || { echoContent red "$current" >&2; return 1; }
+        current=
     fi
+    updated="$(awk -v first="$1" -v second="${2:-$1}" '$0 != first && $0 != second' <<<"$current")" || return 1
+    if [[ "$action" == install ]]; then
+        updated="${updated:+$updated$'\n'}$1"
+    fi
+    [[ "$current" != "$updated" ]] || return 0
+    set -o pipefail
+    printf '%s\n' "$updated" | crontab -
+)
+
+installCronTLS() {
+    [[ -f "$XRAY_AGENT_ETC_DIR/install.sh" ]] || return 1
+    xray_agent_update_cron install "$(xray_agent_tls_renew_cron_line)"
+}
+
+xray_agent_remove_cron_jobs() {
+    xray_agent_update_cron remove "$(xray_agent_tls_renew_cron_line)" "$(xray_agent_geodata_cron_line)"
 }
 
 xray_agent_tls_renew_cron_line() {
-    printf '%s\n' '30 1 * * * /bin/bash /etc/xray-agent/install.sh RenewTLS >> /etc/xray-agent/crontab_tls.log 2>&1'
+    printf '30 1 * * * /bin/bash %s/install.sh RenewTLS >> %s/crontab_tls.log 2>&1\n' "$XRAY_AGENT_ETC_DIR" "$XRAY_AGENT_ETC_DIR"
 }
 
 xray_agent_geodata_cron_line() {
-    printf '%s\n' '30 1 * * 1 /bin/bash /etc/xray-agent/auto_update_geodata.sh >> /etc/xray-agent/crontab_geo.log 2>&1'
+    printf '30 2 * * 1 /bin/bash %s/auto_update_geodata.sh >> %s/crontab_geo.log 2>&1\n' "$XRAY_AGENT_ETC_DIR" "$XRAY_AGENT_ETC_DIR"
 }
 
 xray_agent_write_geodata_update_helper() {
@@ -741,30 +631,31 @@ set -e
 XRAY_AGENT_PROJECT_ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${XRAY_AGENT_PROJECT_ROOT}/lib/common.sh"
 source "${XRAY_AGENT_PROJECT_ROOT}/lib/core.sh"
+XRAY_AGENT_ETC_DIR="${XRAY_AGENT_PROJECT_ROOT}"
+runtime_lock_fd=
+xray_agent_runtime_lock -s
 XRAY_AGENT_XRAY_DIR="${XRAY_AGENT_PROJECT_ROOT}/xray"
+xray_agent_require_account_recovery_clear "${XRAY_AGENT_XRAY_DIR}"
 xray_agent_download_geodata
 systemctl restart xray
 EOF
 }
 
 auto_update_geodata() {
-    if [[ -f "/etc/xray-agent/xray/xray" ]] || [[ -f "/etc/xray-agent/xray/geosite.dat" ]] || [[ -f "/etc/xray-agent/xray/geoip.dat" ]]; then
-        xray_agent_write_geodata_update_helper
-        chmod +x /etc/xray-agent/auto_update_geodata.sh
-        crontab -l >/etc/xray-agent/backup_crontab.cron
-        historyCrontab=$(sed '/auto_update_geodata.sh/d' /etc/xray-agent/backup_crontab.cron)
-        echo "${historyCrontab}" >/etc/xray-agent/backup_crontab.cron
-        xray_agent_geodata_cron_line >>/etc/xray-agent/backup_crontab.cron
-        printf '\n' >>/etc/xray-agent/backup_crontab.cron
-        crontab /etc/xray-agent/backup_crontab.cron
+    local task
+    task="$(xray_agent_geodata_cron_line)" || return 1
+    if [[ -f "$XRAY_AGENT_XRAY_DIR/xray" || -f "$XRAY_AGENT_XRAY_DIR/geosite.dat" || -f "$XRAY_AGENT_XRAY_DIR/geoip.dat" ]]; then
+        xray_agent_write_geodata_update_helper || return 1
+        chmod +x "$XRAY_AGENT_ETC_DIR/auto_update_geodata.sh" || return 1
+        xray_agent_update_cron install "$task"
     else
-        crontab -l | grep -v 'auto_update_geodata.sh' | crontab -
+        xray_agent_update_cron remove "$task"
     fi
 }
 
-xray_agent_apply_sysctl_defaults() {
-    if ! grep -q "net.ipv4.tcp_fastopen=3" /etc/sysctl.conf 2>/dev/null; then
-        echo "net.ipv4.tcp_fastopen=3" >>/etc/sysctl.conf
+xray_agent_enable_fastopen() {
+    sysctl -w net.ipv4.tcp_fastopen=3 || return 1
+    if ! grep -Fxq "net.ipv4.tcp_fastopen=3" /etc/sysctl.conf 2>/dev/null; then
+        printf '\nnet.ipv4.tcp_fastopen=3\n' >>/etc/sysctl.conf
     fi
-    sysctl -p >/dev/null 2>&1 || true
 }

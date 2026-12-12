@@ -18,11 +18,12 @@ if ! source "${XRAY_AGENT_CHECK_INSTALL}"; then
 fi
 
 initVar
-readConfigHostPathUUID
+xray_agent_hysteria2_load_hop_state || exit 1
 
 if [[ -z "${Hysteria2HopPorts:-}" ]]; then
-    printf 'xray-agent: Hysteria2 udpHop is not enabled, skip REDIRECT check\n'
+    printf 'xray-agent: Hysteria2 port hopping is not enabled, skip REDIRECT check\n'
     exit 0
 fi
 
+Hysteria2Port="$(xray_agent_inbound_port "$(xray_agent_hysteria2_inbound_file)")"
 xray_agent_hysteria2_repair_hop_redirects

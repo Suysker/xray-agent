@@ -4,14 +4,6 @@ if [[ -z "${XRAY_AGENT_PROJECT_ROOT:-}" ]]; then
     XRAY_AGENT_PROJECT_ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
-xray_agent_protocol_template_dir() {
-    echo "${XRAY_AGENT_PROJECT_ROOT}/templates/xray"
-}
-
-xray_agent_share_template_dir() {
-    echo "${XRAY_AGENT_PROJECT_ROOT}/templates/share"
-}
-
 xray_agent_reset_protocol_profile() {
     XRAY_AGENT_PROTOCOL_NAME=
     XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE=
@@ -67,8 +59,8 @@ xray_agent_generate_clients_json() {
     local protocol="$1"
     local uuid_csv="$2"
     local xhttp_flow=""
-    if [[ "${protocol}" == "VLESS_XHTTP" ]] && declare -F xray_agent_xhttp_vision_flow_for_new_config >/dev/null 2>&1; then
-        xhttp_flow="$(xray_agent_xhttp_vision_flow_for_new_config)"
+    if [[ "${protocol}" == "VLESS_XHTTP" ]]; then
+        xhttp_flow="${3-$(xray_agent_xhttp_vision_flow_for_new_config)}"
     fi
     jq -nc --arg protocol "${protocol}" --arg uuidCsv "${uuid_csv}" --arg xhttpFlow "${xhttp_flow}" '
       ($uuidCsv | split(",") | map(select(length > 0))) as $uuids
@@ -78,27 +70,16 @@ xray_agent_generate_clients_json() {
             {id: ., flow: "xtls-rprx-vision"}
           elif $protocol == "VLESS_XHTTP" then
             {id: .} + (if $xhttpFlow != "" then {flow: $xhttpFlow} else {} end)
-          elif $protocol == "VLESS_WS" then
-            {id: .}
-          elif $protocol == "VMESS_WS" then
-            {id: ., alterId: 0}
           elif $protocol == "HYSTERIA2" then
             {auth: ., level: 0, email: .}
           else
-            {id: .}
+            error("未知的客户端类型: " + $protocol)
           end
         )'
 }
 
-generate_clients() {
-    xray_agent_generate_clients_json "$1" "$2"
-}
-
 xray_agent_generate_vless_decryption() {
     local vlessenc_output
-    if ! xray_agent_xray_supports_command vlessenc; then
-        return 1
-    fi
     vlessenc_output="$("${ctlPath}" vlessenc 2>/dev/null)" || return 1
     awk '
         /Authentication: ML-KEM-768/ {pq = 1; next}
@@ -141,26 +122,18 @@ xray_agent_vless_encryption_from_decryption() {
 }
 
 xray_agent_prepare_vless_encryption() {
-    if [[ -n "${VLESSDecryption:-}" && "${VLESSDecryption}" != "none" ]]; then
-        VLESSEncryption="$(xray_agent_vless_encryption_from_decryption "${VLESSDecryption}" || true)"
-        [[ -n "${VLESSEncryption}" ]] && return 0
+    if [[ -z "${VLESSDecryption:-}" ]]; then
+        VLESSDecryption="$(xray_agent_generate_vless_decryption)" && [[ -n "${VLESSDecryption}" ]] || return 1
     fi
-    VLESSDecryption="$(xray_agent_generate_vless_decryption || true)"
-    if [[ -n "${VLESSDecryption}" ]]; then
-        VLESSEncryption="$(xray_agent_vless_encryption_from_decryption "${VLESSDecryption}" || true)"
-        [[ -n "${VLESSEncryption}" ]] && return 0
-    fi
-    VLESSDecryption="none"
-    VLESSEncryption="none"
-    echoContent yellow " ---> 当前 Xray-core 不支持或无法生成 VLESS Encryption，VLESS WS/XHTTP 将使用 encryption=none。"
+    VLESSEncryption="$(xray_agent_vless_encryption_from_decryption "${VLESSDecryption}")" || {
+        echoContent red " ---> 无法从现有 VLESS 密钥推导客户端参数，已停止生成" >&2
+        return 1
+    }
 }
 
 xray_agent_generate_ech_material() {
     local ech_domain="$1"
     local ech_output
-    if ! xray_agent_xray_supports_tls_ech; then
-        return 1
-    fi
     ech_output="$("${ctlPath}" tls ech --serverName "${ech_domain}" 2>/dev/null)" || return 1
     ECHConfigList="$(awk '/^ECH config list:/ {getline; gsub(/\r/, "", $0); print; exit}' <<<"${ech_output}")"
     ECHServerKeys="$(awk '/^ECH server keys:/ {getline; gsub(/\r/, "", $0); print; exit}' <<<"${ech_output}")"
@@ -170,14 +143,13 @@ xray_agent_generate_ech_material() {
 xray_agent_prepare_tls_ech() {
     local ech_domain="${TLSDomain:-${domain:-}}"
     if [[ -n "${ECHServerKeys:-}" ]]; then
-        ECHConfigList="$(xray_agent_tls_ech_config_list_value || true)"
-        return 0
+        ECHConfigList="$(xray_agent_tls_ech_config_list_value)" && [[ -n "${ECHConfigList}" ]]
+        return
     fi
     [[ -n "${ech_domain}" ]] || return 0
     if ! xray_agent_generate_ech_material "${ech_domain}"; then
-        ECHServerKeys=
-        ECHConfigList=
-        echoContent yellow " ---> 当前 Xray-core 不支持或无法生成 TLS ECH，TLS 分享不会输出 ech。"
+        echoContent red " ---> 无法生成 TLS ECH，已停止生成" >&2
+        return 1
     fi
 }
 
@@ -196,30 +168,15 @@ xray_agent_vless_decryption_for_inbound() {
 
 xray_agent_protocol_variant() {
     local requested_variant="${1:-}"
-    if [[ -n "${requested_variant}" ]]; then
+    if [[ "${XRAY_AGENT_PROTOCOL_SECURITY}" != auto ]]; then
+        echo "${XRAY_AGENT_PROTOCOL_SECURITY}"
+    elif [[ -n "${requested_variant}" ]]; then
         echo "${requested_variant}"
     elif [[ "${coreInstallType}" == "2" ]]; then
         echo "reality"
     else
         echo "tls"
     fi
-}
-
-xray_agent_protocol_security_value() {
-    local variant
-    variant="$(xray_agent_protocol_variant "${1:-}")"
-    case "${XRAY_AGENT_PROTOCOL_SECURITY}" in
-        auto)
-            if [[ "${variant}" == "reality" ]]; then
-                echo "reality"
-            else
-                echo "tls"
-            fi
-            ;;
-        *)
-            echo "${XRAY_AGENT_PROTOCOL_SECURITY}"
-            ;;
-    esac
 }
 
 xray_agent_protocol_address_value() {
@@ -263,11 +220,7 @@ xray_agent_protocol_port_value() {
             echo "${RealityPort}"
             ;;
         hysteria2)
-            if declare -F xray_agent_hysteria2_listen_port_value >/dev/null 2>&1; then
-                xray_agent_hysteria2_listen_port_value
-            else
-                echo "443"
-            fi
+            xray_agent_hysteria2_listen_port_value
             ;;
         auto)
             if [[ "${variant}" == "reality" ]]; then
@@ -304,43 +257,32 @@ xray_agent_protocol_sni_value() {
 }
 
 xray_agent_protocol_path_value() {
-    case "${XRAY_AGENT_PROTOCOL_PATH_SOURCE}" in
-        path)
-            echo "/${path}"
-            ;;
-        path_ws)
-            echo "/${path}ws"
-            ;;
-        path_vws)
-            echo "/${path}vws"
-            ;;
-        *)
-            echo ""
-            ;;
-    esac
+    if [[ "${XRAY_AGENT_PROTOCOL_PATH_SOURCE}" == path ]]; then
+        printf '/%s\n' "${path}"
+    fi
+}
+
+xray_agent_xhttp_tls_client_mode() {
+    local mode="${XHTTPMode:-auto}" file
+    file="$(xray_agent_nginx_conf_file alone.conf)"
+    if [[ "${mode}" == auto && -n "${path:-}" && -f "${file}" ]] &&
+        awk -v route="/${path}" '
+            $1 == "location" { selected = ($2 == route) }
+            selected && $1 == "grpc_pass" && $2 ~ /^grpc:\/\/(127\.0\.0\.1|\[::1\]):31305;$/ { found=1 }
+            $1 == "}" { selected=0 }
+            END { exit !found }
+        ' "${file}"; then
+        mode=stream-up
+    fi
+    printf '%s\n' "${mode}"
 }
 
 xray_agent_tls_fallbacks_json() {
-    local ws_dest vmess_ws_dest nginx_dest
-    ws_dest="$(xray_agent_loopback_endpoint 31297)"
-    vmess_ws_dest="$(xray_agent_loopback_endpoint 31299)"
-    nginx_dest="$(xray_agent_loopback_endpoint 31300)"
-    jq -nc \
-        --arg wsPath "${XRAY_FALLBACK_WS_PATH}" \
-        --arg vmessWsPath "${XRAY_FALLBACK_VMESS_WS_PATH}" \
-        --arg wsDest "${ws_dest}" \
-        --arg vmessWsDest "${vmess_ws_dest}" \
-        --arg nginxDest "${nginx_dest}" \
-        '[{path:$wsPath,dest:$wsDest,xver:1},{path:$vmessWsPath,dest:$vmessWsDest,xver:1},{dest:$nginxDest,xver:0}]'
+    jq -nc --arg nginxDest "$(xray_agent_loopback_endpoint 31300)" '[{dest:$nginxDest,xver:1}]'
 }
 
 xray_agent_reality_fallbacks_json() {
     local xhttp_dest
-    if declare -F xray_agent_install_profile_has_protocol >/dev/null 2>&1 &&
-        ! xray_agent_install_profile_has_protocol "vless_xhttp"; then
-        jq -nc '[]'
-        return 0
-    fi
     xhttp_dest="$(xray_agent_loopback_endpoint 31305)"
     jq -nc --arg xhttpDest "${xhttp_dest}" '[{dest:$xhttpDest,xver:0}]'
 }
@@ -355,55 +297,30 @@ xray_agent_csv_json_array() {
       | map(select(length > 0))'
 }
 
-xray_agent_short_ids_json_array() {
-    local csv_value="$1"
-    csv_value="${csv_value//\"/}"
-    jq -nc --arg csv "${csv_value}" '
-      ($csv
-      | split(",")
-      | map(gsub("^\\s+|\\s+$"; ""))
-      | map(select(length > 0))) as $ids
-      | if $ids == [] then [""] else $ids end'
-}
-
-xray_agent_generate_mldsa65_material() {
-    local mldsa_output
-    if ! xray_agent_xray_supports_command mldsa65; then
-        return 1
-    fi
-    mldsa_output="$("${ctlPath}" mldsa65 2>/dev/null)" || return 1
-    RealityMldsa65Seed="$(xray_agent_parse_x25519_field "${mldsa_output}" "Seed")"
-    RealityMldsa65Verify="$(xray_agent_parse_x25519_field "${mldsa_output}" "Verify")"
-    [[ -n "${RealityMldsa65Seed}" && -n "${RealityMldsa65Verify}" ]]
-}
-
 xray_agent_prepare_reality_mldsa65() {
-    local status_json cert_length summary
-    status_json="$(xray_agent_reality_target_pq_status_json "${RealityDestDomain}")"
-    if [[ "$(printf '%s\n' "${status_json}" | jq -r '.mldsa65_allowed')" != "true" ]]; then
-        RealityMldsa65Seed=
-        RealityMldsa65Verify=
-        cert_length="$(printf '%s\n' "${status_json}" | jq -r '.certificate_length // "未知"')"
-        echoContent yellow " ---> 目标站点证书链较短或无法确认，脚本不会启用 pqv（后量子签名校验）。证书链长度=${cert_length}，基础 Reality 不受影响。"
-        return 0
+    local status_json summary reason material
+    status_json="$(xray_agent_reality_target_pq_status_json "$RealityDestDomain")" || return 1
+    summary="$(jq -er '.summary' <<<"$status_json")" || return 1
+    reason="$(jq -r '.reason' <<<"$status_json")"
+    case "$summary" in
+        unsuitable)
+            if [[ -n "${RealityMldsa65Seed:-}" ]]; then
+                echoContent yellow " ---> 将移除 ML-DSA-65 签名，更新后请重新导入分享链接。"
+            fi
+            RealityMldsa65Seed=
+            RealityMldsa65Verify=
+            echoContent yellow " ---> $reason，本次不配置 pqv。"
+            return 0 ;;
+        complete | partial) ;;
+        *) echoContent red " ---> $reason，停止更新，不更改 ML-DSA-65 配置。" >&2; return 1 ;;
+    esac
+    if [[ -z "${RealityMldsa65Seed:-}" ]]; then
+        material="$("$ctlPath" mldsa65 2>/dev/null)" || return 1
+        RealityMldsa65Seed="$(xray_agent_parse_x25519_field "$material" Seed)"
+        [[ -n "$RealityMldsa65Seed" ]] || return 1
     fi
-    summary="$(printf '%s\n' "${status_json}" | jq -r '.summary')"
-    if [[ "${summary}" == "complete" ]]; then
-        cert_length="$(printf '%s\n' "${status_json}" | jq -r '.certificate_length')"
-        echoContent green " ---> Reality 后量子增强检查通过：证书链长度=${cert_length}，支持 X25519MLKEM768，已启用 pqv。"
-    elif [[ "${summary}" == "partial" ]]; then
-        cert_length="$(printf '%s\n' "${status_json}" | jq -r '.certificate_length')"
-        echoContent yellow " ---> Reality 后量子增强部分可用：证书链长度=${cert_length}，已启用 pqv；但未检测到 X25519MLKEM768。"
-    fi
-    if [[ -n "${RealityMldsa65Seed:-}" ]]; then
-        RealityMldsa65Verify="$(xray_agent_reality_mldsa65_verify_value || true)"
-        return 0
-    fi
-    if ! xray_agent_generate_mldsa65_material; then
-        RealityMldsa65Seed=
-        RealityMldsa65Verify=
-        echoContent yellow " ---> 当前 Xray-core 不支持或无法生成 pqv，Reality 分享链接不会包含 pqv；基础 Reality 不受影响。"
-    fi
+    RealityMldsa65Verify="$(xray_agent_reality_mldsa65_verify_value)" || return 1
+    echoContent green " ---> $reason，将配置 ML-DSA-65 签名。"
 }
 
 xray_agent_reality_mldsa65_seed_json_entry() {
@@ -412,48 +329,36 @@ xray_agent_reality_mldsa65_seed_json_entry() {
     fi
 }
 
+xray_agent_tls_certificate_json() {
+    local base="${XRAY_AGENT_TLS_DIR}/${TLSDomain}" responder=
+    if [[ -s "${base}.crt" ]]; then
+        responder="$(openssl x509 -in "${base}.crt" -noout -ocsp_uri)" || return 1
+    fi
+    jq -nc --arg base "${base}" --arg responder "${responder}" '
+        {certificateFile:($base+".crt"), keyFile:($base+".key")}
+        + (if $responder != "" then {ocspStapling:3600} else {} end)'
+}
+
 xray_agent_render_vless_tcp_tls_inbound() {
     local clients_json="$1"
     local accept_proxy_protocol="$2"
     local sniffing_json="$3"
+    local XRAY_SOCKOPT_JSON="$4"
     xray_agent_load_protocol_profile "vless_tcp_tls"
-    xray_agent_export_xray_network_template_vars
+    xray_agent_export_xray_network_template_vars "$accept_proxy_protocol" "${reuse443:-n}"
     export XRAY_CLIENTS_JSON="${clients_json}"
-    export XRAY_FALLBACK_WS_PATH="/${path}ws"
-    export XRAY_FALLBACK_VMESS_WS_PATH="/${path}vws"
     export XRAY_FALLBACKS_JSON
-    export XRAY_SOCKOPT_JSON
     export XRAY_SNIFFING_JSON="${sniffing_json}"
     export XRAY_INBOUND_PORT="${Port}"
     export XRAY_INBOUND_TAG="VLESSTCP"
     export XRAY_ACCEPT_PROXY_PROTOCOL="${accept_proxy_protocol}"
-    export XRAY_TLS_DOMAIN="${TLSDomain}"
+    local XRAY_TLS_CERTIFICATE_JSON
+    XRAY_TLS_CERTIFICATE_JSON="$(xray_agent_tls_certificate_json)" || return 1
     export XRAY_VLESS_DECRYPTION
     export XRAY_TLS_ECH_SERVER_KEYS_JSON_ENTRY
     XRAY_FALLBACKS_JSON="$(xray_agent_tls_fallbacks_json)"
-    XRAY_SOCKOPT_JSON="$(xray_agent_sockopt_with_proxy_protocol "${accept_proxy_protocol}")"
     XRAY_VLESS_DECRYPTION="$(xray_agent_vless_decryption_for_inbound fallback)"
     XRAY_TLS_ECH_SERVER_KEYS_JSON_ENTRY="$(xray_agent_tls_ech_server_keys_json_entry)"
-    xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/xray/inbounds/${XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE}" "${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
-}
-
-xray_agent_render_vless_ws_legacy_config() {
-    xray_agent_load_protocol_profile "vless_ws_tls"
-    xray_agent_export_xray_network_template_vars
-    export XRAY_CLIENTS_JSON="$1"
-    export XRAY_SNIFFING_JSON="$2"
-    export XRAY_WS_PATH="/${path}ws"
-    export XRAY_VLESS_DECRYPTION
-    XRAY_VLESS_DECRYPTION="$(xray_agent_vless_decryption_for_inbound direct)"
-    xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/xray/inbounds/${XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE}" "${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
-}
-
-xray_agent_render_vmess_ws_legacy_config() {
-    xray_agent_load_protocol_profile "vmess_ws_tls"
-    xray_agent_export_xray_network_template_vars
-    export XRAY_CLIENTS_JSON="$1"
-    export XRAY_SNIFFING_JSON="$2"
-    export XRAY_WS_PATH="/${path}vws"
     xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/xray/inbounds/${XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE}" "${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
 }
 
@@ -461,11 +366,11 @@ xray_agent_render_vless_reality_tcp_inbound() {
     local clients_json="$1"
     local accept_proxy_protocol="$2"
     local sniffing_json="$3"
+    local XRAY_SOCKOPT_JSON="$4"
     xray_agent_load_protocol_profile "vless_reality_tcp"
-    xray_agent_export_xray_network_template_vars
+    xray_agent_export_xray_network_template_vars "$accept_proxy_protocol" "${reuse443:-n}"
     export XRAY_CLIENTS_JSON="${clients_json}"
     export XRAY_FALLBACKS_JSON
-    export XRAY_SOCKOPT_JSON
     export XRAY_SNIFFING_JSON="${sniffing_json}"
     export XRAY_INBOUND_PORT="${RealityPort}"
     export XRAY_INBOUND_TAG="VLESSReality"
@@ -477,9 +382,13 @@ xray_agent_render_vless_reality_tcp_inbound() {
     export XRAY_REALITY_MLDSA65_SEED_JSON_ENTRY
     export XRAY_VLESS_DECRYPTION
     XRAY_FALLBACKS_JSON="$(xray_agent_reality_fallbacks_json)"
-    XRAY_SOCKOPT_JSON="$(xray_agent_sockopt_with_proxy_protocol "${accept_proxy_protocol}")"
     XRAY_REALITY_SERVER_NAMES_JSON="$(xray_agent_csv_json_array "${RealityServerNames}")"
-    XRAY_REALITY_SHORT_IDS_JSON="$(xray_agent_short_ids_json_array "${RealityShortID}")"
+    local file="${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
+    if [[ -f "${file}" ]]; then
+        XRAY_REALITY_SHORT_IDS_JSON="$(jq -ec '.inbounds[0].streamSettings.realitySettings.shortIds | select(type=="array" and length>0)' "${file}")" || return 1
+    else
+        XRAY_REALITY_SHORT_IDS_JSON="$(jq -nc --arg sid "${RealityShortID}" '[$sid]')" || return 1
+    fi
     XRAY_REALITY_MLDSA65_SEED_JSON_ENTRY="$(xray_agent_reality_mldsa65_seed_json_entry)"
     XRAY_VLESS_DECRYPTION="$(xray_agent_vless_decryption_for_inbound fallback)"
     xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/xray/inbounds/${XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE}" "${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
@@ -489,16 +398,18 @@ xray_agent_render_vless_xhttp_inbound() {
     local clients_json="$1"
     local inbound_port="$2"
     local sniffing_json="$3"
+    local XRAY_SOCKOPT_JSON="$4"
     xray_agent_load_protocol_profile "vless_xhttp"
     xray_agent_export_xray_network_template_vars
     export XRAY_CLIENTS_JSON="${clients_json}"
     export XRAY_INBOUND_PORT="${inbound_port}"
     export XRAY_INBOUND_TAG="VLESSXHTTP"
     export XRAY_XHTTP_PATH="/${path}"
-    export XRAY_SOCKOPT_JSON
+    local mode
+    mode="$(xray_agent_xhttp_mode_from_inbound "$(xray_agent_xhttp_inbound_file)")" || return 1
+    XRAY_XHTTP_MODE_JSON="$(xray_agent_json_string "${mode:-${XRAY_AGENT_PROTOCOL_MODE}}")" || return 1
     export XRAY_SNIFFING_JSON="${sniffing_json}"
     export XRAY_VLESS_DECRYPTION
-    XRAY_SOCKOPT_JSON="$(xray_agent_sockopt_with_proxy_protocol "false")"
     XRAY_VLESS_DECRYPTION="$(xray_agent_vless_decryption_for_inbound direct)"
     xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/xray/inbounds/${XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE}" "${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
 }
@@ -515,18 +426,16 @@ xray_agent_hysteria2_default_masquerade_with_source() {
     XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_URL=
     XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE=
 
-    if declare -F xray_agent_nginx_real_site_masquerade_url >/dev/null 2>&1; then
-        candidate="$(xray_agent_nginx_real_site_masquerade_url)"
-        if [[ -n "${candidate}" ]]; then
-            XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_URL="${candidate}"
-            XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE="本机/自有站点"
-            return 0
-        fi
-    fi
-
     if [[ "${include_existing}" == "true" && -n "${Hysteria2MasqueradeURL:-}" ]]; then
         XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_URL="${Hysteria2MasqueradeURL}"
-        XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE="外部兜底"
+        XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE="已有配置"
+        return 0
+    fi
+
+    candidate="$(xray_agent_nginx_real_site_masquerade_url)" || return 1
+    if [[ -n "${candidate}" ]]; then
+        XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_URL="${candidate}"
+        XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE="本机/自有站点"
         return 0
     fi
 
@@ -544,13 +453,11 @@ xray_agent_hysteria2_default_masquerade_with_source() {
         return 0
     fi
 
-    if declare -F xray_agent_nginx_masquerade_context_json >/dev/null 2>&1; then
-        candidate="$(xray_agent_nginx_masquerade_context_json | jq -r 'select(.source != "real-site") | .masquerade_url // empty')"
-        if [[ -n "${candidate}" ]]; then
-            XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_URL="${candidate}"
-            XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE="外部兜底"
-            return 0
-        fi
+    candidate="$(xray_agent_nginx_masquerade_context_json | jq -r 'select(.source != "real-site") | .masquerade_url // empty')"
+    if [[ -n "${candidate}" ]]; then
+        XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_URL="${candidate}"
+        XRAY_AGENT_HYSTERIA2_DEFAULT_MASQUERADE_SOURCE="外部兜底"
+        return 0
     fi
 
     return 0
@@ -577,30 +484,17 @@ xray_agent_hysteria2_reality_masquerade_url() {
 
 xray_agent_hysteria2_domain_candidates() {
     {
+        if [[ -n "${Hysteria2Domain:-}" ]]; then
+            printf '%s\n' "${Hysteria2Domain}"
+        fi
         if [[ -n "${domain:-}" ]]; then
             xray_agent_cert_normalize_domain "${domain}"
         fi
         if [[ -n "${TLSDomain:-}" ]]; then
             xray_agent_cert_normalize_domain "${TLSDomain}"
         fi
-        if declare -F xray_agent_cert_inventory_domains >/dev/null 2>&1; then
-            xray_agent_cert_inventory_domains
-        elif [[ -d "${XRAY_AGENT_TLS_DIR:-/etc/xray-agent/tls}" ]]; then
-            local cert_file
-            for cert_file in "${XRAY_AGENT_TLS_DIR:-/etc/xray-agent/tls}"/*.crt; do
-                [[ -f "${cert_file}" ]] && basename "${cert_file}" .crt
-            done
-        fi
+        xray_agent_cert_inventory_domains
     } | sed '/^\*$/d;/^$/d' | awk '!seen[$0]++'
-}
-
-xray_agent_hysteria2_domain_valid() {
-    local candidate="$1"
-    [[ -n "${candidate}" ]] || return 1
-    [[ "${candidate}" != *" "* && "${candidate}" != *"/"* && "${candidate}" != *":"* ]] || return 1
-    [[ "${candidate}" == *.* ]] || return 1
-    [[ "${candidate}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]] || return 1
-    [[ "${candidate}" != *..* ]] || return 1
 }
 
 xray_agent_hysteria2_cert_pair_exists() {
@@ -623,7 +517,7 @@ xray_agent_hysteria2_domain_candidate_status() {
         fi
     elif [[ -n "${current_tls}" && "${candidate}" == "${domain:-}" ]] && xray_agent_hysteria2_cert_pair_exists "${current_tls}"; then
         printf '使用当前 TLS 证书: %s\n' "${current_tls}"
-    elif [[ -n "$(xray_agent_cert_acme_dir "${candidate}")" ]]; then
+    elif xray_agent_acme_method "$candidate" >/dev/null; then
         printf 'acme 记录存在，可安装证书文件\n'
     else
         printf '需要申请或安装证书\n'
@@ -634,9 +528,9 @@ xray_agent_hysteria2_read_custom_domain() {
     local input_domain normalized_domain
     while true; do
         echoContent yellow "请输入 Hysteria2 使用的域名[必须是自己控制且可签发证书的真实域名]:"
-        read -r -p "域名:" input_domain
+        read -r -p "域名:" input_domain || return 1
         normalized_domain="$(xray_agent_cert_normalize_domain "${input_domain}")"
-        if xray_agent_hysteria2_domain_valid "${normalized_domain}"; then
+        if xray_agent_cert_domain_valid "${normalized_domain}"; then
             XRAY_AGENT_HYSTERIA2_SELECTED_DOMAIN="${normalized_domain}"
             return 0
         fi
@@ -661,20 +555,20 @@ xray_agent_hysteria2_select_tls_domain() {
         echoContent yellow "$((candidate_index + 1)).${candidates[$candidate_index]} ($(xray_agent_hysteria2_domain_candidate_status "${candidates[$candidate_index]}"))"
     done
     echoContent yellow "0.自定义域名"
-    read -r -p "请选择[回车=1]:" selected_item
+    read -r -p "请选择[回车=1]:" selected_item || return 1
     selected_item="${selected_item:-1}"
 
     if [[ "${selected_item}" == "0" ]]; then
         xray_agent_hysteria2_read_custom_domain
         return $?
     fi
-    if [[ "${selected_item}" =~ ^[0-9]+$ ]] && ((selected_item >= 1 && selected_item <= ${#candidates[@]})); then
+    if xray_agent_positive_integer "${selected_item}" && ((selected_item <= ${#candidates[@]})); then
         XRAY_AGENT_HYSTERIA2_SELECTED_DOMAIN="${candidates[$((selected_item - 1))]}"
         return 0
     fi
 
     normalized_input="$(xray_agent_cert_normalize_domain "${selected_item}")"
-    if xray_agent_hysteria2_domain_valid "${normalized_input}"; then
+    if xray_agent_cert_domain_valid "${normalized_input}"; then
         XRAY_AGENT_HYSTERIA2_SELECTED_DOMAIN="${normalized_input}"
         return 0
     fi
@@ -715,11 +609,15 @@ xray_agent_hysteria2_port_spec_valid() {
             start="${item}"
             end="${item}"
         fi
-        [[ "${start}" =~ ^[0-9]+$ && "${end}" =~ ^[0-9]+$ ]] || return 1
+        ((${#start} <= 5 && ${#end} <= 5)) || return 1
         start_num=$((10#${start}))
         end_num=$((10#${end}))
         ((start_num >= 1 && start_num <= 65535 && end_num >= 1 && end_num <= 65535 && start_num <= end_num)) || return 1
     done
+}
+
+xray_agent_hysteria2_hop_interval_valid() {
+    [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]] && (($1 >= 5 && $1 <= 3600))
 }
 
 xray_agent_hysteria2_prompt_hop_interval() {
@@ -728,7 +626,7 @@ xray_agent_hysteria2_prompt_hop_interval() {
     while true; do
         read -r -p "端口跳跃间隔[秒，回车默认${default_value}]:" input_value
         input_value="${input_value:-${default_value}}"
-        if [[ "${input_value}" =~ ^[0-9]+$ ]] && ((input_value >= 5 && input_value <= 3600)); then
+        if xray_agent_hysteria2_hop_interval_valid "${input_value}"; then
             printf '%s\n' "${input_value}"
             return 0
         fi
@@ -766,52 +664,17 @@ xray_agent_hysteria2_prompt_port_hopping() {
     Hysteria2HopInterval="$(xray_agent_hysteria2_prompt_hop_interval "${Hysteria2HopInterval:-30}")"
 }
 
-xray_agent_hysteria2_allow_udp_port_item() {
-    local item="$1"
-    local firewall_item="${item}"
-    if [[ "${item}" == *-* ]]; then
-        firewall_item="${item/-/:}"
-    fi
-
-    if systemctl status netfilter-persistent 2>/dev/null | grep -q "active (exited)"; then
-        if command -v iptables >/dev/null 2>&1; then
-            iptables -C INPUT -p udp --dport "${firewall_item}" -m comment --comment "allow ${item}($(xray_agent_firewall_comment))" -j ACCEPT 2>/dev/null ||
-                iptables -I INPUT -p udp --dport "${firewall_item}" -m comment --comment "allow ${item}($(xray_agent_firewall_comment))" -j ACCEPT 2>/dev/null || true
-        fi
-        if command -v ip6tables >/dev/null 2>&1; then
-            ip6tables -C INPUT -p udp --dport "${firewall_item}" -m comment --comment "allow ${item}($(xray_agent_firewall_comment))" -j ACCEPT 2>/dev/null ||
-                ip6tables -I INPUT -p udp --dport "${firewall_item}" -m comment --comment "allow ${item}($(xray_agent_firewall_comment))" -j ACCEPT 2>/dev/null || true
-        fi
-        netfilter-persistent save >/dev/null 2>&1 || true
-    elif systemctl status ufw 2>/dev/null | grep -q "active (exited)"; then
-        if ufw status | grep -q "Status: active"; then
-            ufw status | grep -q "${firewall_item}/udp" || sudo ufw allow "${firewall_item}/udp" || true
-        else
-            echoContent yellow " ---> UFW未启用，跳过${item}/udp放行"
-        fi
-    elif systemctl status firewalld 2>/dev/null | grep -q "active (running)"; then
-        if ! firewall-cmd --list-ports --permanent | grep -qw "${item}/udp"; then
-            firewall-cmd --zone=public --add-port="${item}/udp" --permanent >/dev/null 2>&1 || true
-            firewall-cmd --reload >/dev/null 2>&1 || true
-        fi
-    else
-        echoContent yellow " ---> 未检测到已启用防火墙，跳过${item}/udp放行"
-    fi
-}
-
 xray_agent_hysteria2_allow_hop_ports() {
     local port_spec="${Hysteria2HopPorts:-}"
     local item
-    local -a hop_items
     [[ -n "${port_spec}" ]] || return 0
     if ! xray_agent_hysteria2_port_spec_valid "${port_spec}"; then
         echoContent yellow " ---> Hysteria2 端口跳跃范围格式无效，已跳过本机防火墙放行: ${port_spec}"
         return 0
     fi
-    IFS=',' read -r -a hop_items <<<"${port_spec}"
-    for item in "${hop_items[@]}"; do
-        xray_agent_hysteria2_allow_udp_port_item "${item}"
-    done
+    while IFS= read -r item; do
+        allowPort "$item" udp || echoContent red " ---> 已应用配置，但本机 UDP/$item 放行失败，请检查防火墙" >&2
+    done < <(xray_agent_hysteria2_port_spec_items "$port_spec")
     echoContent yellow " ---> 请确认云厂商安全组/外部防火墙也已放行 UDP/${port_spec}；本机防火墙放行和 REDIRECT 都无法处理云侧丢包。"
 }
 
@@ -842,17 +705,14 @@ xray_agent_hysteria2_hop_redirect_backend() {
     return 1
 }
 
-xray_agent_hysteria2_iptables_redirects_present() {
-    local command_name="$1"
-    local port_spec="$2"
-    local listen_port="$3"
-    local comment item dport
+xray_agent_hysteria2_iptables_redirects() {
+    local action="$1" tool="$2" ports="$3" listen_port="$4" comment item
     comment="$(xray_agent_hysteria2_hop_redirect_comment)"
     while IFS= read -r item; do
-        [[ "${item}" == "${listen_port}" ]] && continue
-        dport="${item/-/:}"
-        "${command_name}" -t nat -C PREROUTING -p udp --dport "${dport}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${listen_port}" >/dev/null 2>&1 || return 1
-    done < <(xray_agent_hysteria2_port_spec_items "${port_spec}")
+        [[ "$item" == "$listen_port" ]] && continue
+        xray_agent_iptables_rule "$action" "$tool" nat PREROUTING -p udp --dport "${item/-/:}" \
+            -m comment --comment "$comment" -j REDIRECT --to-ports "$listen_port" || return $?
+    done < <(xray_agent_hysteria2_port_spec_items "$ports")
 }
 
 xray_agent_hysteria2_nft_redirect_item_present() {
@@ -900,7 +760,7 @@ xray_agent_hysteria2_hop_redirect_state() {
     }
     case "${backend}" in
         iptables)
-            if xray_agent_hysteria2_iptables_redirects_present iptables "${ports}" "${listen_port}"; then
+            if xray_agent_hysteria2_iptables_redirects check iptables "${ports}" "${listen_port}"; then
                 printf 'normal\n'
                 return 0
             fi
@@ -933,38 +793,6 @@ xray_agent_hysteria2_hop_redirect_status() {
     xray_agent_hysteria2_hop_redirect_state_label "${state}"
 }
 
-xray_agent_hysteria2_iptables_apply_redirects() {
-    local command_name="$1"
-    local port_spec="$2"
-    local listen_port="$3"
-    local comment item dport
-    comment="$(xray_agent_hysteria2_hop_redirect_comment)"
-    while IFS= read -r item; do
-        [[ "${item}" == "${listen_port}" ]] && continue
-        dport="${item/-/:}"
-        if ! "${command_name}" -t nat -C PREROUTING -p udp --dport "${dport}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${listen_port}" >/dev/null 2>&1; then
-            if ! "${command_name}" -t nat -I PREROUTING -p udp --dport "${dport}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${listen_port}" >/dev/null 2>&1; then
-                return 1
-            fi
-        fi
-    done < <(xray_agent_hysteria2_port_spec_items "${port_spec}")
-}
-
-xray_agent_hysteria2_iptables_remove_redirects() {
-    local command_name="$1"
-    local port_spec="$2"
-    local listen_port="$3"
-    local comment item dport
-    comment="$(xray_agent_hysteria2_hop_redirect_comment)"
-    while IFS= read -r item; do
-        [[ "${item}" == "${listen_port}" ]] && continue
-        dport="${item/-/:}"
-        while "${command_name}" -t nat -D PREROUTING -p udp --dport "${dport}" -m comment --comment "${comment}" -j REDIRECT --to-ports "${listen_port}" >/dev/null 2>&1; do
-            :
-        done
-    done < <(xray_agent_hysteria2_port_spec_items "${port_spec}")
-}
-
 xray_agent_hysteria2_nft_ensure_chain() {
     command -v nft >/dev/null 2>&1 || return 1
     nft list table inet xray_agent >/dev/null 2>&1 || nft add table inet xray_agent >/dev/null 2>&1 || return 1
@@ -979,7 +807,7 @@ xray_agent_hysteria2_nft_remove_redirects() {
     comment="$(xray_agent_hysteria2_hop_redirect_comment)"
     while IFS= read -r handle; do
         [[ -n "${handle}" ]] || continue
-        nft delete rule inet xray_agent prerouting handle "${handle}" >/dev/null 2>&1 || true
+        nft delete rule inet xray_agent prerouting handle "${handle}" || return 1
     done < <(nft -a list chain inet xray_agent prerouting 2>/dev/null | awk -v comment="${comment}" '
         index($0, comment) {
             for (i = 1; i <= NF; i++) {
@@ -999,15 +827,20 @@ xray_agent_hysteria2_nft_apply_redirects() {
     comment="$(xray_agent_hysteria2_hop_redirect_comment)"
     while IFS= read -r item; do
         [[ "${item}" == "${listen_port}" ]] && continue
-        nft add rule inet xray_agent prerouting udp dport "${item}" redirect to ":${listen_port}" comment "${comment}" >/dev/null 2>&1 || return 1
+        nft add rule inet xray_agent prerouting udp dport "${item}" redirect to ":${listen_port}" comment "\"${comment}\"" || return 1
     done < <(xray_agent_hysteria2_port_spec_items "${port_spec}")
 }
 
 xray_agent_hysteria2_save_redirect_rules() {
     if systemctl status netfilter-persistent >/dev/null 2>&1; then
-        netfilter-persistent save >/dev/null 2>&1 || true
+        netfilter-persistent save >/dev/null || return 1
     elif command -v nft >/dev/null 2>&1 && systemctl status nftables >/dev/null 2>&1; then
-        nft list ruleset >/etc/nftables.conf 2>/dev/null || true
+        local temp_file
+        temp_file="$(mktemp /etc/nftables.conf.XXXXXX)" || return 1
+        if ! nft list ruleset >"${temp_file}" || ! mv -fT -- "${temp_file}" /etc/nftables.conf; then
+            rm -f -- "${temp_file}"
+            return 1
+        fi
     fi
 }
 
@@ -1016,13 +849,13 @@ xray_agent_hysteria2_remove_hop_redirects() {
     local listen_port="${2:-443}"
     [[ -n "${ports}" ]] || return 0
     if command -v iptables >/dev/null 2>&1; then
-        xray_agent_hysteria2_iptables_remove_redirects iptables "${ports}" "${listen_port}"
+        xray_agent_hysteria2_iptables_redirects remove iptables "${ports}" "${listen_port}" || return 1
         if command -v ip6tables >/dev/null 2>&1; then
-            xray_agent_hysteria2_iptables_remove_redirects ip6tables "${ports}" "${listen_port}" || true
+            xray_agent_hysteria2_iptables_redirects remove ip6tables "${ports}" "${listen_port}" || return 1
         fi
     fi
     if command -v nft >/dev/null 2>&1; then
-        xray_agent_hysteria2_nft_remove_redirects
+        xray_agent_hysteria2_nft_remove_redirects || return 1
     fi
     xray_agent_hysteria2_save_redirect_rules
 }
@@ -1036,24 +869,24 @@ xray_agent_hysteria2_apply_hop_redirects() {
         return 1
     fi
     if command -v iptables >/dev/null 2>&1; then
-        if ! xray_agent_hysteria2_iptables_apply_redirects iptables "${ports}" "${listen_port}"; then
-            xray_agent_hysteria2_iptables_remove_redirects iptables "${ports}" "${listen_port}"
+        if ! xray_agent_hysteria2_iptables_redirects apply iptables "${ports}" "${listen_port}"; then
+            xray_agent_hysteria2_iptables_redirects remove iptables "${ports}" "${listen_port}"
             return 1
         fi
         if command -v ip6tables >/dev/null 2>&1; then
-            xray_agent_hysteria2_iptables_apply_redirects ip6tables "${ports}" "${listen_port}" || echoContent yellow " ---> IPv6 UDP REDIRECT 写入失败，已保留 IPv4 规则。"
+            xray_agent_hysteria2_iptables_redirects apply ip6tables "${ports}" "${listen_port}" || echoContent yellow " ---> IPv6 UDP REDIRECT 写入失败，已保留 IPv4 规则。"
         fi
         xray_agent_hysteria2_save_redirect_rules
-        return 0
+        return $?
     fi
     if command -v nft >/dev/null 2>&1; then
-        xray_agent_hysteria2_nft_remove_redirects
+        xray_agent_hysteria2_nft_remove_redirects || return 1
         if ! xray_agent_hysteria2_nft_apply_redirects "${ports}" "${listen_port}"; then
             xray_agent_hysteria2_nft_remove_redirects
             return 1
         fi
         xray_agent_hysteria2_save_redirect_rules
-        return 0
+        return $?
     fi
     echoContent red " ---> 未检测到 iptables/nft，无法创建 Hysteria2 UDP REDIRECT"
     return 1
@@ -1107,13 +940,11 @@ xray_agent_hysteria2_repair_hop_redirects() {
 xray_agent_hysteria2_replace_hop_redirects() {
     local old_ports="${1:-}"
     local new_ports="${2:-}"
-    local listen_port="${3:-443}"
-    xray_agent_hysteria2_remove_hop_redirects "${old_ports}" "${listen_port}"
+    local old_port="${3:-443}" new_port="${4:-443}"
+    xray_agent_hysteria2_remove_hop_redirects "${old_ports}" "${old_port}" || return 1
     if [[ -n "${new_ports}" ]]; then
-        if ! xray_agent_hysteria2_apply_hop_redirects "${new_ports}" "${listen_port}"; then
-            xray_agent_hysteria2_apply_hop_redirects "${old_ports}" "${listen_port}" || true
-            return 1
-        fi
+        xray_agent_hysteria2_apply_hop_redirects "${new_ports}" "${new_port}" || return 1
+        xray_agent_hysteria2_hop_redirect_state "${new_ports}" "${new_port}" >/dev/null
     fi
 }
 
@@ -1122,7 +953,7 @@ xray_agent_hysteria2_listen_port_value() {
 }
 
 xray_agent_hysteria2_hop_ports_value() {
-    if [[ -n "${Hysteria2HopPorts:-}" ]] && xray_agent_hysteria2_port_spec_valid "${Hysteria2HopPorts}"; then
+    if [[ -n "${Hysteria2HopPorts:-}" ]]; then
         printf '%s\n' "${Hysteria2HopPorts}"
     fi
 }
@@ -1147,6 +978,8 @@ xray_agent_hysteria2_display_ports() {
 
 xray_agent_hysteria2_prepare_tls_domain() {
     local previous_domain="${domain:-}" previous_tls_domain="${TLSDomain:-}" selected_domain
+    xray_agent_runtime_lock -x || return 1
+    xray_agent_cert_recovery_clear || return 1
     xray_agent_hysteria2_select_tls_domain || return 1
     selected_domain="${XRAY_AGENT_HYSTERIA2_SELECTED_DOMAIN}"
     [[ -n "${selected_domain:-}" ]] || xray_agent_error " ---> Hysteria2 域名不可为空"
@@ -1157,11 +990,12 @@ xray_agent_hysteria2_prepare_tls_domain() {
         TLSDomain="${selected_domain}"
     fi
 
-    if [[ ! -f "${XRAY_AGENT_TLS_DIR}/${TLSDomain}.crt" || ! -f "${XRAY_AGENT_TLS_DIR}/${TLSDomain}.key" ]]; then
-        if declare -F xray_agent_ensure_acme_tools >/dev/null 2>&1; then
-            xray_agent_ensure_acme_tools
-        fi
-        installTLS 1 0
+    if [[ "${selected_domain}" != "${previous_domain}" || ! -v install_committed || "${install_committed}" == true ]]; then
+        installTLS 1 hysteria2 || return 1
+    fi
+    Hysteria2Domain="${domain}"
+    if [[ ! -v install_committed || "${install_committed}" == true ]]; then
+        installCronTLS 1 || return 1
     fi
 }
 
@@ -1212,7 +1046,7 @@ xray_agent_validate_reuse_hysteria2_config() {
         fi
     fi
     if [[ -n "${hop_interval}" ]]; then
-        if [[ ! "${hop_interval}" =~ ^[0-9]+$ ]] || ((hop_interval < 5 || hop_interval > 3600)); then
+        if ! xray_agent_hysteria2_hop_interval_valid "${hop_interval}"; then
             xray_agent_reuse_result block "端口跳跃间隔不在 5-3600 秒范围: ${hop_interval}"
             return 1
         fi
@@ -1232,17 +1066,12 @@ xray_agent_hysteria2_reuse_summary() {
 xray_agent_hysteria2_prepare_runtime() {
     local reuse_hysteria2_config="n"
     local default_masquerade_url default_masquerade_source input_masquerade_url
-    xray_agent_hysteria2_prepare_tls_domain
-    echoContent yellow " ---> Hysteria2 需要当前 Xray-core 支持内置 Hysteria2；旧内核请先用菜单 14 升级"
-    if ! xray_agent_xray_supports_hysteria2; then
-        echoContent red " ---> 当前 Xray-core 不支持内置 Hysteria2，请先通过菜单 14 升级到正式版 v26.3.27 或更新版本。"
-        return 1
-    fi
+    xray_agent_hysteria2_prepare_tls_domain || return 1
     if [[ "$(xray_agent_public_ip_total_count)" -gt 1 ]]; then
         echoContent yellow " ---> 检测到多个公网 IP。Hysteria2/UDP 在多出口场景可能需要你确认系统路由和云防火墙，避免 UDP 回复源地址不一致。"
     fi
-    checkUDPPort 443
-    allowPort 443 udp
+    checkUDPPort 443 || return 1
+    allowPort 443 udp || return 1
 
     if [[ -n "${Hysteria2MasqueradeURL:-}" ]]; then
         xray_agent_validate_reuse_hysteria2_config || true
@@ -1275,112 +1104,72 @@ xray_agent_hysteria2_prepare_runtime() {
     fi
 
     Hysteria2Port=443
-    xray_agent_hysteria2_allow_hop_ports
 }
 
 xray_agent_hysteria2_finalmask_suffix() {
     local up_mbps="${Hysteria2BrutalUpMbps:-0}"
     local down_mbps="${Hysteria2BrutalDownMbps:-0}"
-    local hop_ports="${Hysteria2HopPorts:-}"
-    local hop_interval="${Hysteria2HopInterval:-30}"
     local quic_params
-    local use_brutal=false use_up=false use_down=false use_hop=false
 
-    [[ "${up_mbps}" != "0" || "${down_mbps}" != "0" ]] && use_brutal=true
-    [[ "${up_mbps}" != "0" ]] && use_up=true
-    [[ "${down_mbps}" != "0" ]] && use_down=true
-    if [[ -n "${hop_ports}" ]]; then
-        if xray_agent_hysteria2_port_spec_valid "${hop_ports}"; then
-            use_hop=true
-        else
-            echoContent yellow " ---> Hysteria2 端口跳跃范围格式无效，已跳过 udpHop: ${hop_ports}" >&2
-            hop_ports=
-        fi
-    fi
-
-    if [[ "${use_brutal}" != "true" && "${use_hop}" != "true" ]]; then
-        printf ''
-        return 0
-    fi
-    if ! xray_agent_xray_supports_finalmask; then
-        echoContent yellow " ---> 当前 Xray-core 不支持 Hysteria2 高级参数，Brutal/端口跳跃参数已跳过。请通过菜单 14 升级 Xray-core 后再启用。" >&2
-        printf ''
-        return 0
-    fi
-
-    quic_params="$(jq -nc \
-        --arg up "${up_mbps} mbps" \
-        --arg down "${down_mbps} mbps" \
-        --arg ports "${hop_ports}" \
-        --argjson interval "${hop_interval}" \
-        --argjson useBrutal "${use_brutal}" \
-        --argjson useUp "${use_up}" \
-        --argjson useDown "${use_down}" \
-        --argjson useHop "${use_hop}" \
-        '{
-          quicParams:
-            ((if $useBrutal then {congestion:"brutal"} else {} end)
-            + (if $useUp then {brutalUp:$up} else {} end)
-            + (if $useDown then {brutalDown:$down} else {} end)
-            + (if $useHop then {udpHop:{ports:$ports, interval:$interval}} else {} end))
-        }')"
+    [[ "${up_mbps}" != 0 || "${down_mbps}" != 0 ]] || return 0
+    quic_params="$(jq -nc --arg up "${up_mbps}" --arg down "${down_mbps}" '
+        {quicParams: ({congestion:"brutal"}
+          + (if $up != "0" then {brutalUp:($up + " mbps")} else {} end)
+          + (if $down != "0" then {brutalDown:($down + " mbps")} else {} end))}
+    ')" || return 1
     printf ',\n        "finalmask": %s' "${quic_params}"
 }
 
 xray_agent_render_hysteria2_inbound() {
     local clients_json="$1"
     local sniffing_json="$2"
-    xray_agent_load_protocol_profile "hysteria2"
+    local XRAY_SOCKOPT_JSON="$3"
+    xray_agent_load_protocol_profile "hysteria2" || return 1
     xray_agent_export_xray_network_template_vars
     export XRAY_HYSTERIA2_CLIENTS_JSON="${clients_json}"
     export XRAY_HYSTERIA2_MASQUERADE_URL_JSON
     export XRAY_HYSTERIA2_FINALMASK_SUFFIX
     export XRAY_SNIFFING_JSON="${sniffing_json}"
-    export XRAY_TLS_DOMAIN="${TLSDomain}"
+    local XRAY_TLS_CERTIFICATE_JSON
+    XRAY_TLS_CERTIFICATE_JSON="$(xray_agent_tls_certificate_json)" || return 1
     export XRAY_TLS_ECH_SERVER_KEYS_JSON_ENTRY
     XRAY_HYSTERIA2_MASQUERADE_URL_JSON="$(xray_agent_json_string "${Hysteria2MasqueradeURL:-$(xray_agent_hysteria2_default_masquerade_url)}")"
-    XRAY_HYSTERIA2_FINALMASK_SUFFIX="$(xray_agent_hysteria2_finalmask_suffix)"
+    XRAY_HYSTERIA2_FINALMASK_SUFFIX="$(xray_agent_hysteria2_finalmask_suffix)" || return 1
     XRAY_TLS_ECH_SERVER_KEYS_JSON_ENTRY="$(xray_agent_tls_ech_server_keys_json_entry)"
     xray_agent_render_template "${XRAY_AGENT_TEMPLATE_DIR}/xray/inbounds/${XRAY_AGENT_PROTOCOL_INBOUND_TEMPLATE}" "${configPath}${XRAY_AGENT_PROTOCOL_CONFIG_FILE}"
 }
 
 xray_agent_hysteria2_render_from_current_users() {
-    local clients_json sniffing_json
+    local domain="${domain:-}" TLSDomain="${TLSDomain:-}"
     if [[ -z "${UUID:-}" ]]; then
-        xray_agent_prepare_uuid
+        xray_agent_prepare_uuid || return 1
     fi
-    xray_agent_hysteria2_prepare_runtime
-    clients_json="$(xray_agent_generate_clients_json "HYSTERIA2" "${UUID}")"
-    sniffing_json="$(xray_agent_default_sniffing_json)"
-    xray_agent_render_hysteria2_inbound "${clients_json}" "${sniffing_json}"
+    xray_agent_hysteria2_prepare_runtime || return 1
+    xray_agent_render_install_profile_protocol hysteria2 false
 }
 
 xray_agent_hysteria2_enable_or_reconfigure() {
     readInstallType
     readInstallProtocolType
-    readConfigHostPathUUID
+    readConfigHostPathUUID || return 1
     if [[ -z "${coreInstallType}" ]]; then
         echoContent red " ---> 未安装 Xray-core 套餐，请先安装 TLS 或 Reality 套餐"
         return 1
     fi
-    xray_agent_hysteria2_render_from_current_users
-    if declare -F xray_agent_refresh_xray_service >/dev/null 2>&1; then
-        xray_agent_refresh_xray_service || echoContent yellow " ---> xray.service 刷新失败，请手动检查 systemd 配置"
-    fi
-    reloadCore
+    xray_agent_hysteria2_change reconfigure || return 1
     readInstallType
     readInstallProtocolType
-    readConfigHostPathUUID
+    readConfigHostPathUUID || return 1
     echoContent green " ---> Hysteria2 已启用，UDP/443"
 }
 
 xray_agent_hysteria2_uninstall() {
-    local hysteria2_file="${configPath}09_Hysteria2_inbounds.json"
+    local hysteria2_file
+    hysteria2_file="$(xray_agent_hysteria2_inbound_file)"
     if [[ -f "${hysteria2_file}" ]]; then
         xray_agent_hysteria2_status_summary
         xray_agent_confirm_action "确认卸载 Hysteria2 协议入口？" "n" || return 0
-        rm -f "${hysteria2_file}"
-        reloadCore
+        xray_agent_hysteria2_change uninstall || return 1
         echoContent green " ---> Hysteria2 已卸载"
     else
         echoContent yellow " ---> Hysteria2 未安装"
@@ -1401,126 +1190,196 @@ xray_agent_hysteria2_json_clear_udp_hop_file() {
     '
 }
 
-xray_agent_hysteria2_apply_hop_config() {
-    local action="$1"
-    local ports="${2:-}"
-    local interval="${3:-30}"
-    local hysteria2_file="${configPath}09_Hysteria2_inbounds.json"
-    local backup_file="${hysteria2_file}.bak.$(date +%s)"
-    local old_ports listen_port redirect_state redirect_label
-
-    [[ -f "${hysteria2_file}" ]] || {
-        echoContent red " ---> Hysteria2 未安装"
+xray_agent_hysteria2_save_hop_state() {
+    local state_file="$1" ports="$2" interval="$3" temp_file
+    if [[ -z "${ports}" ]]; then
+        rm -f -- "${state_file}"
+        return $?
+    fi
+    if ! xray_agent_hysteria2_port_spec_valid "${ports}" || ! xray_agent_hysteria2_hop_interval_valid "${interval}"; then
+        echoContent red " ---> Hysteria2 跳跃端口或间隔无效" >&2
         return 1
-    }
+    fi
+    mkdir -p -- "${state_file%/*}" || return 1
+    temp_file="$(mktemp "${state_file}.XXXXXX")" || return 1
+    if ! jq -n --arg ports "${ports}" --argjson interval "${interval}" '{ports:$ports, interval:$interval}' >"${temp_file}" ||
+        ! mv -fT -- "${temp_file}" "${state_file}"; then
+        rm -f -- "${temp_file}"
+        return 1
+    fi
+}
 
-    old_ports="$(jq -r '.inbounds[0].streamSettings.finalmask.quicParams.udpHop.ports // empty' "${hysteria2_file}" | tr -d '\r')"
-    listen_port="$(xray_agent_inbound_port "${hysteria2_file}")"
-    listen_port="${listen_port:-443}"
-
-    cp "${hysteria2_file}" "${backup_file}" || return 1
-    case "${action}" in
-        enable)
-            if ! xray_agent_json_update_file "${hysteria2_file}" '
-              .inbounds[0].streamSettings.finalmask = (.inbounds[0].streamSettings.finalmask // {})
-              | .inbounds[0].streamSettings.finalmask.quicParams = (.inbounds[0].streamSettings.finalmask.quicParams // {})
-              | .inbounds[0].streamSettings.finalmask.quicParams.udpHop = {ports:$ports, interval:$interval}
-            ' --arg ports "${ports}" --argjson interval "${interval}"; then
-                mv "${backup_file}" "${hysteria2_file}"
-                echoContent red " ---> 写入 Hysteria2 端口跳跃配置失败"
-                return 1
-            fi
-            ;;
-        disable)
-            if ! xray_agent_hysteria2_json_clear_udp_hop_file "${hysteria2_file}"; then
-                mv "${backup_file}" "${hysteria2_file}"
-                echoContent red " ---> 关闭 Hysteria2 端口跳跃失败"
-                return 1
-            fi
-            ;;
-        *)
-            rm -f "${backup_file}"
+xray_agent_hysteria2_migrate_hop_state() (
+    local inbound_file fields ports interval snapshot
+    local Hysteria2HopPorts Hysteria2HopInterval Hysteria2Port
+    xray_agent_hysteria2_load_hop_state || return 1
+    inbound_file="$(xray_agent_hysteria2_inbound_file)"
+    [[ -f "${inbound_file}" ]] || return 0
+    if ! fields="$(jq -ers --arg current "${Hysteria2HopPorts}" '
+        select(length == 1) | .[0].inbounds[0].streamSettings.finalmask.quicParams
+        | if (has("udpHop") | not) then ""
+          elif $current != "" then "discard"
+          else .udpHop
+            | if has("interval") then . else .interval = 30 end
+            | select((.ports | type == "string") and (.interval | type == "number"))
+            | [.ports,.interval] | @tsv
+          end
+    ' "${inbound_file}")"; then
+        echoContent red " ---> 无法导入 Hysteria2 跳跃参数，请检查 ${inbound_file}" >&2
+        return 1
+    fi
+    [[ -n "${fields}" ]] || return 0
+    snapshot="$(mktemp -d)" || return 1
+    if ! xray_agent_hysteria2_snapshot "${snapshot}"; then
+        rm -rf -- "${snapshot}"
+        return 1
+    fi
+    if [[ -z "${Hysteria2HopPorts}" ]]; then
+        IFS=$'\t' read -r ports interval <<<"${fields}"
+        if ! xray_agent_hysteria2_save_hop_state "$(xray_agent_hysteria2_hop_state_path)" "${ports}" "${interval}"; then
+            rm -rf -- "${snapshot}"
             return 1
-            ;;
-    esac
-
-    if ! xray_agent_xray_config_test; then
-        mv "${backup_file}" "${hysteria2_file}"
-        echoContent red " ---> Xray 配置测试失败，已回滚 Hysteria2 端口跳跃配置"
-        [[ -f /tmp/xray-agent-xray-test.log ]] && tail -n 30 /tmp/xray-agent-xray-test.log
+        fi
+    fi
+    if ! xray_agent_hysteria2_json_clear_udp_hop_file "${inbound_file}" ||
+        { [[ "${1:-}" != staged ]] && ! xray_agent_xray_config_test; }; then
+        xray_agent_hysteria2_rollback "${snapshot}"
         return 1
     fi
+    rm -rf -- "${snapshot}"
+)
 
-    case "${action}" in
-        enable)
-            if ! xray_agent_hysteria2_replace_hop_redirects "${old_ports}" "${ports}" "${listen_port}"; then
-                mv "${backup_file}" "${hysteria2_file}"
-                xray_agent_hysteria2_replace_hop_redirects "${ports}" "${old_ports}" "${listen_port}" || true
-                echoContent red " ---> Hysteria2 本机 UDP REDIRECT 写入失败，已回滚端口跳跃配置"
-                return 1
-            fi
-            ;;
-        disable)
-            if ! xray_agent_hysteria2_replace_hop_redirects "${old_ports}" "" "${listen_port}"; then
-                mv "${backup_file}" "${hysteria2_file}"
-                xray_agent_hysteria2_apply_hop_redirects "${old_ports}" "${listen_port}" || true
-                echoContent red " ---> Hysteria2 本机 UDP REDIRECT 清理失败，已回滚端口跳跃配置"
-                return 1
-            fi
-            ;;
-    esac
+xray_agent_hysteria2_snapshot() {
+    local snapshot="$1" inbound_file state_file
+    inbound_file="$(xray_agent_hysteria2_inbound_file)"
+    state_file="$(xray_agent_hysteria2_hop_state_path)"
+    [[ ! -e "${inbound_file}" ]] || cp -p -- "${inbound_file}" "${snapshot}/inbound" || return 1
+    [[ ! -e "${state_file}" ]] || cp -p -- "${state_file}" "${snapshot}/state" || return 1
+}
 
-    if ! reloadCore; then
-        mv "${backup_file}" "${hysteria2_file}"
-        case "${action}" in
-            enable) xray_agent_hysteria2_replace_hop_redirects "${ports}" "${old_ports}" "${listen_port}" || true ;;
-            disable) xray_agent_hysteria2_apply_hop_redirects "${old_ports}" "${listen_port}" || true ;;
-        esac
-        reloadCore || true
-        echoContent red " ---> Xray reload 失败，已回滚 Hysteria2 端口跳跃配置"
-        return 1
-    fi
-
-    rm -f "${backup_file}"
-    if [[ "${action}" == "enable" ]]; then
-        Hysteria2HopPorts="${ports}"
-        Hysteria2HopInterval="${interval}"
-        xray_agent_hysteria2_allow_hop_ports
-        if declare -F xray_agent_refresh_xray_service >/dev/null 2>&1; then
-            xray_agent_refresh_xray_service || echoContent yellow " ---> xray.service 刷新失败，请手动检查 systemd 配置"
-        fi
-        redirect_state="$(xray_agent_hysteria2_hop_redirect_state "${ports}" "${listen_port}")"
-        redirect_label="$(xray_agent_hysteria2_hop_redirect_state_label "${redirect_state}")"
-        if [[ "${redirect_state}" == "normal" ]]; then
-            echoContent green " ---> Hysteria2 端口跳跃已启用: UDP/${ports}，间隔 ${interval} 秒；本机 REDIRECT 状态: ${redirect_label}"
-        else
-            echoContent yellow " ---> Hysteria2 端口跳跃已启用: UDP/${ports}，间隔 ${interval} 秒；本机 REDIRECT 状态: ${redirect_label}，请在 Hysteria2 菜单执行检查/修复"
-        fi
+xray_agent_hysteria2_rollback() {
+    local snapshot="$1" restart="${2:-false}"
+    local inbound_file state_file new_ports="${Hysteria2HopPorts:-}" new_port="${Hysteria2Port:-443}" failed=false
+    inbound_file="$(xray_agent_hysteria2_inbound_file)"
+    state_file="$(xray_agent_hysteria2_hop_state_path)"
+    if [[ -e "${snapshot}/inbound" ]]; then
+        cp -p -- "${snapshot}/inbound" "${inbound_file}" || failed=true
     else
-        Hysteria2HopPorts=
-        Hysteria2HopInterval=
-        if declare -F xray_agent_refresh_xray_service >/dev/null 2>&1; then
-            xray_agent_refresh_xray_service || echoContent yellow " ---> xray.service 刷新失败，请手动检查 systemd 配置"
-        fi
+        rm -f -- "${inbound_file}" || failed=true
+    fi
+    if [[ -e "${snapshot}/state" ]]; then
+        cp -p -- "${snapshot}/state" "${state_file}" || failed=true
+    else
+        rm -f -- "${state_file}" || failed=true
+    fi
+    xray_agent_hysteria2_load_hop_state || failed=true
+    Hysteria2Port="$(xray_agent_inbound_port "${inbound_file}")"
+    if [[ -f "${snapshot}/redirects" ]]; then
+        xray_agent_hysteria2_remove_hop_redirects "${new_ports}" "${new_port}" || failed=true
+        xray_agent_hysteria2_apply_hop_redirects "${Hysteria2HopPorts}" "${Hysteria2Port:-443}" || failed=true
+        xray_agent_refresh_xray_service || failed=true
+    fi
+    if [[ "${restart}" == true ]]; then
+        reloadCore || failed=true
+    fi
+    if [[ "${failed}" == true ]]; then
+        echoContent red " ---> Hysteria2 回滚不完整，请检查 REDIRECT 和服务，原文件保留在 ${snapshot}" >&2
+        return 1
+    fi
+    rm -rf -- "${snapshot}"
+    echoContent red " ---> Hysteria2 操作失败，已还原原配置" >&2
+}
+
+xray_agent_hysteria2_change() {
+    local action="$1" snapshot inbound_file old_ports old_port
+    shift
+    inbound_file="$(xray_agent_hysteria2_inbound_file)"
+    xray_agent_hysteria2_load_hop_state || return 1
+    old_ports="${Hysteria2HopPorts}"
+    Hysteria2Port="$(xray_agent_inbound_port "${inbound_file}")"
+    old_port="${Hysteria2Port:-443}"
+    snapshot="$(mktemp -d)" || return 1
+    if ! xray_agent_hysteria2_snapshot "${snapshot}"; then
+        rm -rf -- "${snapshot}"
+        return 1
+    fi
+    if ! xray_agent_hysteria2_stage_change "${action}" "$@"; then
+        xray_agent_hysteria2_rollback "${snapshot}"
+        return 1
+    fi
+    if ! touch "${snapshot}/redirects" ||
+        ! xray_agent_hysteria2_replace_hop_redirects "${old_ports}" "${Hysteria2HopPorts}" "${old_port}" "${Hysteria2Port:-443}" ||
+        ! xray_agent_refresh_xray_service; then
+        xray_agent_hysteria2_rollback "${snapshot}"
+        return 1
+    fi
+    if [[ "${action}" != install ]] && ! reloadCore; then
+        xray_agent_hysteria2_rollback "${snapshot}" true
+        return 1
+    fi
+    if [[ "${action}" == install && -v hysteria2_install_snapshot ]]; then
+        hysteria2_install_snapshot="${snapshot}"
+        return 0
+    fi
+    xray_agent_hysteria2_allow_hop_ports
+    rm -rf -- "${snapshot}"
+}
+
+xray_agent_hysteria2_stage_change() {
+    local action="$1" inbound_file state_file
+    shift
+    inbound_file="$(xray_agent_hysteria2_inbound_file)"
+    state_file="$(xray_agent_hysteria2_hop_state_path)"
+    case "${action}" in
+        install)
+            xray_agent_render_install_bundle_configs "$@" || return 1
+            ;;
+        reconfigure) xray_agent_hysteria2_render_from_current_users || return 1 ;;
+        uninstall)
+            rm -f -- "${inbound_file}" || return 1
+            Hysteria2HopPorts=
+            Hysteria2HopInterval=
+            ;;
+        enable|disable)
+            [[ -f "${inbound_file}" ]] || return 1
+            Hysteria2HopPorts="${1:-}"
+            Hysteria2HopInterval="${2:-}"
+            ;;
+        *) return 1 ;;
+    esac
+    if [[ "${action}" != install ]]; then
+        xray_agent_xray_config_test || return 1
+    fi
+    xray_agent_hysteria2_save_hop_state "${state_file}" "${Hysteria2HopPorts}" "${Hysteria2HopInterval:-30}"
+}
+
+xray_agent_hysteria2_apply_hop_config() {
+    case "$1" in
+        enable)
+            [[ -n "${2:-}" ]] || return 1
+            xray_agent_hysteria2_change enable "$2" "${3:-30}" || return 1
+            ;;
+        disable) xray_agent_hysteria2_change disable || return 1 ;;
+        *) return 1 ;;
+    esac
+    readConfigHostPathUUID || return 1
+    if [[ -n "${Hysteria2HopPorts}" ]]; then
+        echoContent green " ---> Hysteria2 端口跳跃已启用: UDP/${Hysteria2HopPorts}，间隔 ${Hysteria2HopInterval} 秒；本机 REDIRECT 已验证"
+    else
         echoContent green " ---> Hysteria2 端口跳跃已关闭，本机 REDIRECT 已清理"
     fi
-    readConfigHostPathUUID
 }
 
 xray_agent_hysteria2_manage_port_hopping() {
-    local hysteria2_file="${configPath}09_Hysteria2_inbounds.json"
+    local hysteria2_file
+    hysteria2_file="$(xray_agent_hysteria2_inbound_file)"
     local selected_action default_ports selected_ports selected_interval
 
-    readConfigHostPathUUID
+    readConfigHostPathUUID || return 1
     if [[ ! -f "${hysteria2_file}" ]]; then
         echoContent yellow " ---> Hysteria2 未安装，请先启用 Hysteria2"
         return 0
     fi
-    if ! xray_agent_xray_supports_finalmask; then
-        echoContent red " ---> 当前 Xray-core 不支持 Hysteria2 端口跳跃所需参数，请先通过菜单 14 升级 Xray-core。"
-        return 1
-    fi
-
     xray_agent_hysteria2_status_summary
     echoContent red "=============================================================="
     echoContent yellow "1.开启或修改端口跳跃"
@@ -1566,7 +1425,8 @@ xray_agent_hysteria2_manage_port_hopping() {
 }
 
 xray_agent_hysteria2_client_count() {
-    local hysteria2_file="${configPath}09_Hysteria2_inbounds.json"
+    local hysteria2_file
+    hysteria2_file="$(xray_agent_hysteria2_inbound_file)"
     [[ -f "${hysteria2_file}" ]] || {
         printf '0\n'
         return 0
@@ -1575,7 +1435,8 @@ xray_agent_hysteria2_client_count() {
 }
 
 xray_agent_hysteria2_status_summary() {
-    local hysteria2_file="${configPath}09_Hysteria2_inbounds.json"
+    local hysteria2_file
+    hysteria2_file="$(xray_agent_hysteria2_inbound_file)"
     echoContent skyBlue "-------------------------Hysteria2状态-----------------------------"
     if [[ ! -f "${hysteria2_file}" ]]; then
         echoContent yellow "状态: 未安装"
@@ -1593,7 +1454,7 @@ xray_agent_hysteria2_status_summary() {
     else
         echoContent yellow "端口跳跃: 未启用"
     fi
-    echoContent yellow "证书域名: ${TLSDomain:-未检测}"
+    echoContent yellow "证书域名: ${Hysteria2Domain:-未检测}"
     echoContent yellow "回落 URL: ${Hysteria2MasqueradeURL:-未检测}"
     echoContent yellow "Brutal上行: ${Hysteria2BrutalUpMbps:-0} Mbps"
     echoContent yellow "Brutal下行: ${Hysteria2BrutalDownMbps:-0} Mbps"
@@ -1602,7 +1463,8 @@ xray_agent_hysteria2_status_summary() {
 }
 
 xray_agent_hysteria2_show_accounts() {
-    local hysteria2_file="${configPath}09_Hysteria2_inbounds.json"
+    local hysteria2_file
+    hysteria2_file="$(xray_agent_hysteria2_inbound_file)"
     readConfigHostPathUUID
     if [[ ! -f "${hysteria2_file}" ]]; then
         echoContent yellow " ---> Hysteria2 未安装"

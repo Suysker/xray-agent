@@ -1,15 +1,11 @@
 stream {
     map ${XRAY_DOLLAR}ssl_preread_server_name ${XRAY_DOLLAR}backend_name {
-        default ${NGINX_STREAM_DEFAULT_TARGET};
+        default vision_backend;
 ${NGINX_STREAM_SERVER_NAME_MAP}
     }
 
     upstream vision_backend {
         server ${NGINX_STREAM_VISION_TARGET};
-    }
-
-    upstream reality_backend {
-        server ${NGINX_STREAM_REALITY_TARGET};
     }
 
 ${NGINX_STREAM_EXTRA_UPSTREAMS}

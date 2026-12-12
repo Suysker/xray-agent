@@ -40,6 +40,7 @@ source "${repo_root}/lib/common.sh"
 source "${repo_root}/lib/core.sh"
 source "${repo_root}/lib/egress.sh"
 source "${repo_root}/lib/routing.sh"
+source "${repo_root}/tests/egress_vless_client.sh"
 ctlPath="${xray_binary}"
 
 ip -4 address add "${ipv4_address}/32" dev lo
@@ -126,19 +127,14 @@ private_server_pid="$(start_http_server ipv4 127.0.0.1 "${private_port}" private
 sleep 0.2
 
 write_server_config ipv4
-
+client_outbound="$(egress_test_vless_outbound "${vless_port}" "${uuid}")"
 jq -nc \
-    --arg uuid "${uuid}" \
-    --argjson vlessPort "${vless_port}" \
+    --argjson outbound "${client_outbound}" \
     --argjson socksPort "${socks_port}" \
     '{
       log:{loglevel:"warning"},
       inbounds:[{listen:"127.0.0.1",port:$socksPort,protocol:"socks",settings:{udp:false}}],
-      outbounds:[{
-        protocol:"vless",
-        tag:"server",
-        settings:{vnext:[{address:"127.0.0.1",port:$vlessPort,users:[{id:$uuid,encryption:"none"}]}]}
-      }]
+      outbounds:[$outbound]
     }' >"${temp_dir}/client.json"
 
 "${xray_binary}" run -test -config "${temp_dir}/server.json" >/dev/null

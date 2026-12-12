@@ -27,7 +27,7 @@ xray_agent_adguard_resolv_conf_uses_nameserver() {
 
 xray_agent_adguard_use_local_dns() {
     local nameserver
-    nameserver="$(xray_agent_adguard_nameserver)"
+    nameserver="$(xray_agent_internal_loopback_host)"
     if [[ -d /etc/resolvconf/resolv.conf.d ]]; then
         sudo sed -i '/^nameserver 127.0.0.1/d' /etc/resolvconf/resolv.conf.d/head || return 1
         sudo sed -i '/^nameserver ::1/d' /etc/resolvconf/resolv.conf.d/head || return 1

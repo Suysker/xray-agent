@@ -5,6 +5,7 @@ After=network.target nss-lookup.target
 
 [Service]
 User=root
+Environment=GODEBUG=multipathtcp=0
 Nice=-20
 ${XRAY_SERVICE_EXEC_START_PRE}
 ExecStart=${XRAY_SERVICE_EXEC_START}

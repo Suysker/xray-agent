@@ -16,38 +16,18 @@ xray_agent_subscription_rules_file() {
 }
 
 xray_agent_subscription_custom_rules_file() {
-    printf '%s/custom_rules.json\n' "$(xray_agent_subscription_profile_dir)"
-}
-
-xray_agent_yaml_quote() {
-    jq -Rn --arg value "$1" '$value' | tr -d '\r'
-}
-
-xray_agent_subscription_prepare_state() {
-    readInstallType
-    if [[ -z "${coreInstallType}" ]]; then
-        echoContent red " ---> 未安装，请先安装 TLS 或 Reality 套餐"
-        return 1
-    fi
-    readInstallProtocolType
-    readConfigHostPathUUID
+    printf '%s/state/custom_rules.json\n' "${XRAY_AGENT_ETC_DIR}"
 }
 
 xray_agent_subscription_users() {
-    {
-        [[ -f "${configPath}${frontingType}.json" ]] && jq -r '.inbounds[0].settings.clients[]?.id // empty' "${configPath}${frontingType}.json" 2>/dev/null
-        [[ -f "${configPath}03_VLESS_WS_inbounds.json" ]] && jq -r '.inbounds[0].settings.clients[]?.id // empty' "${configPath}03_VLESS_WS_inbounds.json" 2>/dev/null
-        [[ -f "${configPath}05_VMess_WS_inbounds.json" ]] && jq -r '.inbounds[0].settings.clients[]?.id // empty' "${configPath}05_VMess_WS_inbounds.json" 2>/dev/null
-        [[ -f "${configPath}${RealityfrontingType}.json" ]] && jq -r '.inbounds[0].settings.clients[]?.id // empty' "${configPath}${RealityfrontingType}.json" 2>/dev/null
-        [[ -f "${configPath}08_VLESS_XHTTP_inbounds.json" ]] && jq -r '.inbounds[0].settings.clients[]?.id // empty' "${configPath}08_VLESS_XHTTP_inbounds.json" 2>/dev/null
-        [[ -f "${configPath}09_Hysteria2_inbounds.json" ]] && jq -r '.inbounds[0].settings.clients[]?.auth // empty' "${configPath}09_Hysteria2_inbounds.json" 2>/dev/null
-    } | tr -d '\r' | sed '/^$/d' | sort -u
+    xray_agent_require_account_set || return 1
+    xray_agent_account_ids
 }
 
 xray_agent_subscription_select_users() {
     local users=()
-    local selected_user selected_index
-    mapfile -t users < <(xray_agent_subscription_users)
+    local selected_user selected_index color
+    mapfile -t users < <(xray_agent_account_ids)
 
     if [[ "${#users[@]}" -eq 0 ]]; then
         echoContent red " ---> 未检测到可订阅用户" >&2
@@ -56,8 +36,9 @@ xray_agent_subscription_select_users() {
 
     echoContent skyBlue "-------------------------选择用户-----------------------------" >&2
     echoContent yellow "0.全部用户" >&2
+    color="$(xray_agent_color_code yellow)"
     for selected_index in "${!users[@]}"; do
-        echoContent yellow "$((selected_index + 1)).${users[$selected_index]}" >&2
+        printf '\033[%sm%s.%s\033[0m\n' "${color}" "$((selected_index + 1))" "${users[$selected_index]}" >&2
     done
     read -r -p "请选择[回车=全部]:" selected_user
     selected_user="${selected_user:-0}"
@@ -85,54 +66,51 @@ xray_agent_subscription_base64() {
 
 xray_agent_subscription_uri_list_for_user() {
     local user_id="$1"
-    local uri
-
-    if echo "${currentInstallProtocolType}" | grep -q 0; then
-        xray_agent_build_vless_uri "vless_tcp_tls" "${user_id}" || true
+    if [[ "$currentInstallProtocolType" == *0* ]]; then
+        xray_agent_build_vless_uri "vless_tcp_tls" "${user_id}" || return 1
     fi
-    if echo "${currentInstallProtocolType}" | grep -q 1; then
-        xray_agent_build_vless_uri "vless_ws_tls" "${user_id}" || true
+    if [[ "$currentInstallProtocolType" == *7* ]]; then
+        xray_agent_build_vless_uri "vless_reality_tcp" "${user_id}" reality "${2:-}" || return 1
     fi
-    if echo "${currentInstallProtocolType}" | grep -q 2; then
-        xray_agent_build_vmess_ws_uri "${user_id}" || true
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 7; then
-        uri="$(xray_agent_build_vless_uri "vless_reality_tcp" "${user_id}" 2>/dev/null || true)"
-        [[ -n "${uri}" ]] && printf '%s\n' "${uri}"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 8; then
+    if [[ "$currentInstallProtocolType" == *8* ]]; then
         if [[ "${coreInstallType}" == "1" || "${coreInstallType}" == "3" ]]; then
-            xray_agent_build_vless_uri "vless_xhttp" "${user_id}" "tls" || true
+            xray_agent_build_vless_uri "vless_xhttp" "${user_id}" "tls" || return 1
         fi
         if [[ "${coreInstallType}" == "2" || "${coreInstallType}" == "3" ]]; then
-            uri="$(xray_agent_build_vless_uri "vless_xhttp" "${user_id}" "reality" 2>/dev/null || true)"
-            [[ -n "${uri}" ]] && printf '%s\n' "${uri}"
+            xray_agent_build_vless_uri "vless_xhttp" "${user_id}" reality "${2:-}" || return 1
         fi
     fi
-    if echo "${currentInstallProtocolType}" | grep -q 9; then
-        xray_agent_build_hysteria2_uri "${user_id}" || true
+    if [[ "$currentInstallProtocolType" == *9* ]]; then
+        xray_agent_build_hysteria2_uri "${user_id}" || return 1
     fi
 }
 
 xray_agent_subscription_build_uri_list() {
-    local user_id
+    local user_id content subscription_reality_params=
+    local selectedRealityPublicIP="${XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS:-${selectedRealityPublicIP:-}}"
+    if xray_agent_accounts_include_reality_share; then
+        xray_agent_prepare_reality_share_address || return 1
+        subscription_reality_params="$(xray_agent_reality_share_params)" || return 1
+    fi
     if [[ "$#" -eq 0 ]]; then
         mapfile -t XRAY_AGENT_SUBSCRIPTION_ALL_USERS < <(xray_agent_subscription_users)
         set -- "${XRAY_AGENT_SUBSCRIPTION_ALL_USERS[@]}"
     fi
+    (( $# > 0 )) || return 1
     for user_id in "$@"; do
-        xray_agent_subscription_uri_list_for_user "${user_id}"
-    done | sed '/^$/d'
+        content="$(xray_agent_subscription_uri_list_for_user "$user_id" "$subscription_reality_params")" || return 1
+        [[ -z "$content" ]] || printf '%s\n' "$content"
+    done
 }
 
 xray_agent_subscription_print_universal() {
     local users=()
     local uri_content
-    xray_agent_subscription_prepare_state || return 1
+    xray_agent_prepare_account_export || return 1
     mapfile -t users < <(xray_agent_subscription_select_users)
     [[ "${#users[@]}" -gt 0 ]] || return 1
 
-    uri_content="$(xray_agent_subscription_build_uri_list "${users[@]}")"
+    uri_content="$(xray_agent_subscription_build_uri_list "${users[@]}")" || return 1
     if [[ -z "${uri_content}" ]]; then
         echoContent red " ---> 未生成可用订阅内容"
         return 1
@@ -147,21 +125,25 @@ xray_agent_subscription_print_universal() {
     xray_agent_blank
 }
 
-xray_agent_subscription_rule_json_to_lines() {
+xray_agent_subscription_validate_rules_file() {
     local source_file="$1"
-    jq -r '
-        .rules[]?
-        | [
-            (.id | tostring),
-            (.label // ""),
-            (.name // ""),
-            (.behavior // ""),
-            (.format // ""),
-            (.url // ""),
-            (.target // "PROXY")
-          ]
-        | @tsv
-    ' "${source_file}" | tr -d '\r' | awk -F '\t' 'BEGIN { OFS = "|" } { print $1, $2, $3, $4, $5, $6, $7 }'
+    if [[ ! -f "${source_file}" || -L "${source_file}" ]] || ! jq -se '
+        length == 1 and (.[0].rules |
+            type == "array" and
+            all(.[];
+                (.id | type == "number" and . > 0 and floor == .) and
+                (.name | test("^[A-Za-z0-9_-]+$")) and
+                (.behavior | IN("domain", "ipcidr", "classical")) and
+                (.format | IN("yaml", "text", "mrs")) and
+                (.url | test("^https?://[^|[:space:]]+$")) and
+                (.label == null or (.label | type == "string" and (test("[|\\r\\n]") | not))) and
+                (.target == null or (.target | IN("PROXY", "DIRECT", "REJECT")))
+            ) and (unique_by(.id) | length) == length
+        )
+    ' "${source_file}" >/dev/null; then
+        printf '订阅规则文件不可用，请检查或从备份恢复：%s\n' "${source_file}" >&2
+        return 1
+    fi
 }
 
 xray_agent_subscription_rule_presets() {
@@ -169,34 +151,28 @@ xray_agent_subscription_rule_presets() {
     rules_file="$(xray_agent_subscription_rules_file)"
     custom_rules_file="$(xray_agent_subscription_custom_rules_file)"
 
-    if [[ ! -r "${rules_file}" ]]; then
-        echoContent red " ---> 订阅规则源文件不存在: ${rules_file}" >&2
-        return 1
+    local sources=("${rules_file}")
+    xray_agent_subscription_validate_rules_file "${rules_file}" || return 1
+    if [[ -e "${custom_rules_file}" || -L "${custom_rules_file}" ]]; then
+        xray_agent_subscription_validate_rules_file "${custom_rules_file}" || return 1
+        sources+=("${custom_rules_file}")
     fi
-
-    xray_agent_subscription_rule_json_to_lines "${rules_file}"
-    if [[ -r "${custom_rules_file}" ]]; then
-        xray_agent_subscription_rule_json_to_lines "${custom_rules_file}"
-    fi
+    jq -r '.rules[] | [.id, (.label // ""), .name, .behavior, .format, .url, (.target // "PROXY")] | join("|")' \
+        "${sources[@]}" || return 1
     if [[ -n "${XRAY_AGENT_SUBSCRIPTION_CUSTOM_RULES}" ]]; then
         printf '%s\n' "${XRAY_AGENT_SUBSCRIPTION_CUSTOM_RULES}" | sed '/^$/d'
     fi
 }
 
 xray_agent_subscription_default_rule_ids() {
-    local rules_file
-    rules_file="$(xray_agent_subscription_rules_file)"
-    if [[ -r "${rules_file}" ]]; then
-        jq -r '(.default_ids // [1,2,3,4]) | map(tostring) | join(",")' "${rules_file}" | tr -d '\r'
-    else
-        printf '1,2,3,4\n'
-    fi
+    jq -er '.default_ids | map(tostring) | join(",") | select(length > 0)' "$(xray_agent_subscription_rules_file)"
 }
 
 xray_agent_subscription_default_rule_lines() {
-    local default_ids
-    default_ids="$(xray_agent_subscription_default_rule_ids)"
-    xray_agent_subscription_rule_presets | awk -F '|' -v ids="${default_ids}" '
+    local default_ids presets
+    presets="$(xray_agent_subscription_rule_presets)" || return 1
+    default_ids="$(xray_agent_subscription_default_rule_ids)" || return 1
+    awk -F '|' -v ids="${default_ids}" '
         BEGIN {
             split(ids, id_list, ",")
             for (idx in id_list) {
@@ -204,14 +180,15 @@ xray_agent_subscription_default_rule_lines() {
             }
         }
         wanted[$1]
-    '
+    ' <<<"${presets}"
 }
 
 xray_agent_subscription_select_rule_lines() {
     local presets=()
-    local selected_rules token index line default_ids
-    mapfile -t presets < <(xray_agent_subscription_rule_presets)
-    default_ids="$(xray_agent_subscription_default_rule_ids)"
+    local selected_rules token index line default_ids rule_lines
+    rule_lines="$(xray_agent_subscription_rule_presets)" || return 1
+    mapfile -t presets <<<"${rule_lines}"
+    default_ids="$(xray_agent_subscription_default_rule_ids)" || return 1
 
     echoContent skyBlue "-------------------------规则源-------------------------------" >&2
     for index in "${!presets[@]}"; do
@@ -235,419 +212,120 @@ xray_agent_subscription_select_rule_lines() {
     done
 }
 
-xray_agent_subscription_rule_provider_yaml() {
-    local rule_lines="$1"
-    local id label name behavior format url target ext
-    echo "rule-providers:"
-    while IFS='|' read -r id label name behavior format url target; do
-        [[ -n "${name}" ]] || continue
-        ext="${format}"
-        [[ "${format}" == "mrs" ]] && ext="mrs"
-        printf '  %s:\n' "${name}"
-        printf '    type: http\n'
-        printf '    behavior: %s\n' "${behavior}"
-        printf '    format: %s\n' "${format}"
-        printf '    url: %s\n' "$(xray_agent_yaml_quote "${url}")"
-        printf '    path: ./ruleset/%s.%s\n' "${name}" "${ext}"
-        printf '    interval: 86400\n'
-    done <<<"${rule_lines}"
-}
-
-xray_agent_subscription_rules_yaml() {
-    local rule_lines="$1"
-    local id label name behavior format url target
-    echo "rules:"
-    while IFS='|' read -r id label name behavior format url target; do
-        [[ -n "${name}" ]] || continue
-        printf '  - RULE-SET,%s,%s\n' "${name}" "${target:-PROXY}"
-    done <<<"${rule_lines}"
-    printf '  - MATCH,PROXY\n'
-}
-
-xray_agent_subscription_proxy_name() {
-    local user_id="$1"
-    local suffix="$2"
-    printf '%s-%s\n' "${user_id}" "${suffix}"
-}
-
-xray_agent_subscription_proxy_names_for_user() {
-    local user_id="$1"
-    if echo "${currentInstallProtocolType}" | grep -q 0; then
-        xray_agent_subscription_proxy_name "${user_id}" "VLESS-TCP-TLS"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 1; then
-        xray_agent_subscription_proxy_name "${user_id}" "VLESS-WS-TLS"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 2; then
-        xray_agent_subscription_proxy_name "${user_id}" "VMess-WS-TLS"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 7; then
-        xray_agent_subscription_proxy_name "${user_id}" "VLESS-TCP-Reality"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 8; then
-        if [[ "${coreInstallType}" == "1" || "${coreInstallType}" == "3" ]]; then
-            xray_agent_subscription_proxy_name "${user_id}" "VLESS-XHTTP-TLS"
-        fi
-        if [[ "${coreInstallType}" == "2" || "${coreInstallType}" == "3" ]]; then
-            xray_agent_subscription_proxy_name "${user_id}" "VLESS-XHTTP-Reality"
-        fi
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 9; then
-        xray_agent_subscription_proxy_name "${user_id}" "Hysteria2"
-    fi
-}
-
-xray_agent_subscription_proxy_names() {
-    local user_id
-    for user_id in "$@"; do
-        xray_agent_subscription_proxy_names_for_user "${user_id}"
-    done | sed '/^$/d'
-}
-
-xray_agent_subscription_reality_short_id() {
-    local sid="${RealityShortID//\"/}"
-    printf '%s\n' "${sid%%,*}"
-}
-
-xray_agent_subscription_prepare_reality_address() {
-    if [[ -n "${XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS}" ]]; then
-        return 0
-    fi
-    XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS="$(xray_agent_select_public_ip_for_reality)" || return 1
-    [[ -n "${XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS}" ]]
-}
-
-xray_agent_subscription_yaml_alpn() {
-    local csv="$1"
-    local item
-    IFS=',' read -r -a XRAY_AGENT_SUBSCRIPTION_ALPN_LIST <<<"${csv}"
-    echo "    alpn:"
-    for item in "${XRAY_AGENT_SUBSCRIPTION_ALPN_LIST[@]}"; do
-        item="$(printf '%s' "${item}" | sed 's/^ *//;s/ *$//')"
-        [[ -n "${item}" ]] && printf '      - %s\n' "$(xray_agent_yaml_quote "${item}")"
-    done
-}
-
-xray_agent_subscription_vless_tcp_tls_proxy_yaml() {
-    local user_id="$1"
-    local name port encryption
-    name="$(xray_agent_subscription_proxy_name "${user_id}" "VLESS-TCP-TLS")"
-    port="$(xray_agent_share_port_for_profile vless_tcp_tls tls)"
-    encryption="$(xray_agent_share_encryption_for_profile vless_tcp_tls)"
-    printf '  - name: %s\n' "$(xray_agent_yaml_quote "${name}")"
-    printf '    type: vless\n'
-    printf '    server: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    port: %s\n' "${port}"
-    printf '    uuid: %s\n' "$(xray_agent_yaml_quote "${user_id}")"
-    printf '    udp: true\n'
-    printf '    tls: true\n'
-    printf '    servername: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    client-fingerprint: chrome\n'
-    printf '    flow: xtls-rprx-vision\n'
-    printf '    packet-encoding: xudp\n'
-    printf '    encryption: %s\n' "$(xray_agent_yaml_quote "${encryption}")"
-    printf '    network: tcp\n'
-}
-
-xray_agent_subscription_vless_ws_tls_proxy_yaml() {
-    local user_id="$1"
-    local name port encryption
-    name="$(xray_agent_subscription_proxy_name "${user_id}" "VLESS-WS-TLS")"
-    port="$(xray_agent_share_port_for_profile vless_ws_tls tls)"
-    encryption="$(xray_agent_share_encryption_for_profile vless_ws_tls)"
-    printf '  - name: %s\n' "$(xray_agent_yaml_quote "${name}")"
-    printf '    type: vless\n'
-    printf '    server: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    port: %s\n' "${port}"
-    printf '    uuid: %s\n' "$(xray_agent_yaml_quote "${user_id}")"
-    printf '    udp: true\n'
-    printf '    tls: true\n'
-    printf '    servername: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    client-fingerprint: chrome\n'
-    printf '    encryption: %s\n' "$(xray_agent_yaml_quote "${encryption}")"
-    printf '    network: ws\n'
-    printf '    ws-opts:\n'
-    printf '      path: %s\n' "$(xray_agent_yaml_quote "/${path}ws")"
-    printf '      headers:\n'
-    printf '        Host: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-}
-
-xray_agent_subscription_vmess_ws_tls_proxy_yaml() {
-    local user_id="$1"
-    local name port
-    name="$(xray_agent_subscription_proxy_name "${user_id}" "VMess-WS-TLS")"
-    port="$(xray_agent_share_port_for_profile vmess_ws_tls tls)"
-    printf '  - name: %s\n' "$(xray_agent_yaml_quote "${name}")"
-    printf '    type: vmess\n'
-    printf '    server: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    port: %s\n' "${port}"
-    printf '    uuid: %s\n' "$(xray_agent_yaml_quote "${user_id}")"
-    printf '    alterId: 0\n'
-    printf '    cipher: auto\n'
-    printf '    udp: true\n'
-    printf '    tls: true\n'
-    printf '    servername: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    client-fingerprint: chrome\n'
-    printf '    network: ws\n'
-    printf '    ws-opts:\n'
-    printf '      path: %s\n' "$(xray_agent_yaml_quote "/${path}vws")"
-    printf '      headers:\n'
-    printf '        Host: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-}
-
-xray_agent_subscription_vless_reality_proxy_yaml() {
-    local user_id="$1"
-    local name port sni public_key short_id
-    xray_agent_subscription_prepare_reality_address || return 1
-    name="$(xray_agent_subscription_proxy_name "${user_id}" "VLESS-TCP-Reality")"
-    port="$(xray_agent_share_port_for_profile vless_reality_tcp reality)"
-    sni="$(xray_agent_primary_reality_server_name)"
-    public_key="$(xray_agent_reality_public_key_value || true)"
-    short_id="$(xray_agent_subscription_reality_short_id)"
-    [[ -n "${public_key}" ]] || return 1
-    printf '  - name: %s\n' "$(xray_agent_yaml_quote "${name}")"
-    printf '    type: vless\n'
-    printf '    server: %s\n' "$(xray_agent_yaml_quote "${XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS}")"
-    printf '    port: %s\n' "${port}"
-    printf '    uuid: %s\n' "$(xray_agent_yaml_quote "${user_id}")"
-    printf '    udp: true\n'
-    printf '    tls: true\n'
-    printf '    servername: %s\n' "$(xray_agent_yaml_quote "${sni}")"
-    printf '    client-fingerprint: chrome\n'
-    printf '    flow: xtls-rprx-vision\n'
-    printf '    packet-encoding: xudp\n'
-    printf '    network: tcp\n'
-    printf '    reality-opts:\n'
-    printf '      public-key: %s\n' "$(xray_agent_yaml_quote "${public_key}")"
-    [[ -n "${short_id}" ]] && printf '      short-id: %s\n' "$(xray_agent_yaml_quote "${short_id}")"
-}
-
-xray_agent_subscription_vless_xhttp_proxy_yaml() {
-    local user_id="$1"
-    local variant="$2"
-    local suffix security address port sni encryption name flow_value
-    if [[ "${variant}" == "reality" ]]; then
-        xray_agent_subscription_prepare_reality_address || return 1
-        suffix="VLESS-XHTTP-Reality"
-        security="reality"
-        address="${XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS}"
-        sni="$(xray_agent_primary_reality_server_name)"
-    else
-        suffix="VLESS-XHTTP-TLS"
-        security="tls"
-        address="${domain}"
-        sni="${domain}"
-    fi
-    name="$(xray_agent_subscription_proxy_name "${user_id}" "${suffix}")"
-    port="$(xray_agent_share_port_for_profile vless_xhttp "${variant}")"
-    encryption="$(xray_agent_share_encryption_for_profile vless_xhttp)"
-    printf '  - name: %s\n' "$(xray_agent_yaml_quote "${name}")"
-    printf '    type: vless\n'
-    printf '    server: %s\n' "$(xray_agent_yaml_quote "${address}")"
-    printf '    port: %s\n' "${port}"
-    printf '    uuid: %s\n' "$(xray_agent_yaml_quote "${user_id}")"
-    printf '    udp: true\n'
-    printf '    tls: true\n'
-    printf '    servername: %s\n' "$(xray_agent_yaml_quote "${sni}")"
-    printf '    client-fingerprint: chrome\n'
-    printf '    encryption: %s\n' "$(xray_agent_yaml_quote "${encryption}")"
-    if declare -F xray_agent_xhttp_vision_flow_for_share >/dev/null 2>&1; then
-        flow_value="$(xray_agent_xhttp_vision_flow_for_share)"
-        [[ -n "${flow_value}" ]] && printf '    flow: %s\n' "$(xray_agent_yaml_quote "${flow_value}")"
-    fi
-    printf '    network: xhttp\n'
-    printf '    xhttp-opts:\n'
-    printf '      path: %s\n' "$(xray_agent_yaml_quote "/${path}")"
-    printf '      mode: %s\n' "$(xray_agent_yaml_quote "${XHTTPMode:-auto}")"
-    printf '      headers:\n'
-    printf '        Host: %s\n' "$(xray_agent_yaml_quote "${sni}")"
-    if [[ "${security}" == "reality" ]]; then
-        local public_key short_id
-        public_key="$(xray_agent_reality_public_key_value || true)"
-        short_id="$(xray_agent_subscription_reality_short_id)"
-        [[ -n "${public_key}" ]] || return 1
-        printf '    reality-opts:\n'
-        printf '      public-key: %s\n' "$(xray_agent_yaml_quote "${public_key}")"
-        [[ -n "${short_id}" ]] && printf '      short-id: %s\n' "$(xray_agent_yaml_quote "${short_id}")"
-    fi
-}
-
-xray_agent_subscription_hysteria2_proxy_yaml() {
-    local user_id="$1"
-    local name ports
-    name="$(xray_agent_subscription_proxy_name "${user_id}" "Hysteria2")"
-    ports="$(xray_agent_hysteria2_hop_ports_value)"
-    printf '  - name: %s\n' "$(xray_agent_yaml_quote "${name}")"
-    printf '    type: hysteria2\n'
-    printf '    server: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    port: 443\n'
-    if [[ -n "${ports}" ]]; then
-        printf '    ports: %s\n' "$(xray_agent_yaml_quote "${ports}")"
-        printf '    hop-interval: %s\n' "${Hysteria2HopInterval:-30}"
-    fi
-    printf '    password: %s\n' "$(xray_agent_yaml_quote "${user_id}")"
-    printf '    sni: %s\n' "$(xray_agent_yaml_quote "${domain}")"
-    printf '    skip-cert-verify: false\n'
-    printf '    alpn:\n'
-    printf '      - h3\n'
-}
-
-xray_agent_subscription_proxies_yaml() {
-    local user_id
-    echo "proxies:"
-    for user_id in "$@"; do
-        if echo "${currentInstallProtocolType}" | grep -q 0; then
-            xray_agent_subscription_vless_tcp_tls_proxy_yaml "${user_id}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 1; then
-            xray_agent_subscription_vless_ws_tls_proxy_yaml "${user_id}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 2; then
-            xray_agent_subscription_vmess_ws_tls_proxy_yaml "${user_id}"
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 7; then
-            xray_agent_subscription_vless_reality_proxy_yaml "${user_id}" || echoContent yellow " ---> Clash订阅跳过 Reality TCP: ${user_id}" >&2
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 8; then
-            if [[ "${coreInstallType}" == "1" || "${coreInstallType}" == "3" ]]; then
-                xray_agent_subscription_vless_xhttp_proxy_yaml "${user_id}" "tls"
-            fi
-            if [[ "${coreInstallType}" == "2" || "${coreInstallType}" == "3" ]]; then
-                xray_agent_subscription_vless_xhttp_proxy_yaml "${user_id}" "reality" || echoContent yellow " ---> Clash订阅跳过 XHTTP Reality: ${user_id}" >&2
-            fi
-        fi
-        if echo "${currentInstallProtocolType}" | grep -q 9; then
-            xray_agent_subscription_hysteria2_proxy_yaml "${user_id}"
-        fi
-    done
-}
-
-xray_agent_subscription_proxy_groups_yaml() {
-    local proxy_names=("$@")
-    local proxy_name
-    echo "proxy-groups:"
-    echo "  - name: PROXY"
-    echo "    type: select"
-    echo "    proxies:"
-    echo "      - AUTO"
-    echo "      - DIRECT"
-    for proxy_name in "${proxy_names[@]}"; do
-        printf '      - %s\n' "$(xray_agent_yaml_quote "${proxy_name}")"
-    done
-    echo "  - name: AUTO"
-    echo "    type: url-test"
-    echo "    url: https://www.gstatic.com/generate_204"
-    echo "    interval: 300"
-    echo "    proxies:"
-    for proxy_name in "${proxy_names[@]}"; do
-        printf '      - %s\n' "$(xray_agent_yaml_quote "${proxy_name}")"
-    done
-}
-
 xray_agent_build_clash_subscription() {
-    local users=("$@")
-    local proxy_names=()
-    local rule_lines="${XRAY_AGENT_SUBSCRIPTION_RULE_LINES:-}"
-
-    if [[ "${#users[@]}" -eq 0 ]]; then
+    local rules="${XRAY_AGENT_SUBSCRIPTION_RULE_LINES:-}" flags="${currentInstallProtocolType}"
+    local address="${XRAY_AGENT_SUBSCRIPTION_REALITY_ADDRESS}" public_key= short_id sni= flow=
+    local tls_port= reality_port= tls_http= reality_http= tls_mode= encryption= users=()
+    if (( $# == 0 )); then
         mapfile -t users < <(xray_agent_subscription_users)
+        set -- "${users[@]}"
     fi
-    mapfile -t proxy_names < <(xray_agent_subscription_proxy_names "${users[@]}")
-    if [[ "${#proxy_names[@]}" -eq 0 ]]; then
-        echoContent red " ---> 未生成可用 Mihomo 节点" >&2
-        return 1
+    (( $# )) || { echoContent red " ---> 未生成可用 Mihomo 节点" >&2; return 1; }
+    [[ -n "${rules}" ]] || rules="$(xray_agent_subscription_default_rule_lines)" || return 1
+    if [[ "${flags}" == *0* ]]; then
+        tls_port="$(xray_agent_share_port_for_profile vless_tcp_tls tls)" || return 1
     fi
-    if [[ -z "${rule_lines}" ]]; then
-        rule_lines="$(xray_agent_subscription_default_rule_lines)"
+    if [[ "${flags}" == *8* ]]; then
+        flow="$(xray_agent_xhttp_vision_flow_for_share)" || return 1
+        encryption="$(xray_agent_share_encryption_for_profile vless_xhttp)" || return 1
+        if [[ "${coreInstallType}" == [13] ]]; then
+            tls_http="$(xray_agent_share_port_for_profile vless_xhttp tls)" || return 1
+            tls_mode="$(xray_agent_xhttp_tls_client_mode)" || return 1
+        fi
+        if [[ "${coreInstallType}" == [23] ]]; then
+            reality_http="$(xray_agent_share_port_for_profile vless_xhttp reality)" || return 1
+        fi
     fi
-
-    echo "mixed-port: 7890"
-    echo "allow-lan: false"
-    echo "mode: rule"
-    echo "log-level: info"
-    echo "ipv6: true"
-    xray_agent_subscription_proxies_yaml "${users[@]}"
-    xray_agent_subscription_proxy_groups_yaml "${proxy_names[@]}"
-    xray_agent_subscription_rule_provider_yaml "${rule_lines}"
-    xray_agent_subscription_rules_yaml "${rule_lines}"
+    if xray_agent_accounts_include_reality_share; then
+        public_key="$(xray_agent_reality_public_key_value)" || return 1
+        if [[ -n "${public_key}" && -z "${address}" ]]; then
+            address="$(xray_agent_select_public_ip_for_reality)" || address=
+        fi
+        if [[ -n "${public_key}" && -n "${address}" ]]; then
+            sni="$(xray_agent_primary_reality_server_name)" || return 1
+            if [[ "${flags}" == *7* ]]; then
+                reality_port="$(xray_agent_share_port_for_profile vless_reality_tcp reality)" || return 1
+            fi
+        else
+            echoContent yellow " ---> 缺少入站地址或公钥，Clash 订阅跳过 Reality 节点" >&2
+            reality_http=
+        fi
+    fi
+    short_id="${RealityShortID//\"/}"
+    printf '%s\n' "$@" | jq -Rnre \
+        --arg domain "${domain}" --arg address "${address}" --arg sni "${sni}" \
+        --arg hyDomain "${Hysteria2Domain:-${domain}}" \
+        --arg key "${public_key}" --arg sid "${short_id%%,*}" --rawfile rules <(printf '%s' "${rules}") \
+        --arg tls "${tls_port}" --arg reality "${reality_port}" \
+        --arg tlsHttp "${tls_http}" --arg realityHttp "${reality_http}" \
+        --arg path "/${path}" --arg tlsMode "${tls_mode}" --arg mode "${XHTTPMode:-auto}" --arg flow "${flow}" \
+        --arg encryption "${encryption}" --arg protocols "${flags}" \
+        --arg ports "${Hysteria2HopPorts:-}" --arg interval "${Hysteria2HopInterval:-30}" \
+        -f "${XRAY_AGENT_LIB_DIR}/clash.jq"
 }
 
 xray_agent_subscription_print_clash() {
     local users=()
     local rule_lines
-    xray_agent_subscription_prepare_state || return 1
+    xray_agent_prepare_account_export || return 1
     mapfile -t users < <(xray_agent_subscription_select_users)
     [[ "${#users[@]}" -gt 0 ]] || return 1
-    rule_lines="$(xray_agent_subscription_select_rule_lines)"
-    [[ -n "${rule_lines}" ]] || rule_lines="$(xray_agent_subscription_default_rule_lines)"
+    rule_lines="$(xray_agent_subscription_select_rule_lines)" || return 1
+    [[ -n "${rule_lines}" ]] || return 1
 
-    XRAY_AGENT_SUBSCRIPTION_RULE_LINES="${rule_lines}"
     xray_agent_blank
     echoContent skyBlue "-------------------------Clash/Mihomo订阅---------------------"
-    xray_agent_build_clash_subscription "${users[@]}"
+    XRAY_AGENT_SUBSCRIPTION_RULE_LINES="${rule_lines}" xray_agent_build_clash_subscription "${users[@]}" || return 1
     xray_agent_blank
     echoContent yellow "提示: 规则来自第三方仓库，导入前请确认客户端支持 Mihomo 的 VLESS/Reality/XHTTP/Hysteria2 字段。"
 }
 
 xray_agent_subscription_print_supported_protocols() {
-    xray_agent_subscription_prepare_state || return 1
+    xray_agent_prepare_account_export || return 1
     xray_agent_blank
     echoContent skyBlue "-------------------------订阅支持状态-------------------------"
-    if echo "${currentInstallProtocolType}" | grep -q 0; then
+    if [[ "$currentInstallProtocolType" == *0* ]]; then
         echoContent green "VLESS TCP TLS: 通用订阅 + Clash/Mihomo"
     fi
-    if echo "${currentInstallProtocolType}" | grep -q 1; then
-        echoContent green "VLESS WS TLS: 通用订阅 + Clash/Mihomo"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 2; then
-        echoContent green "VMess WS TLS: 通用订阅 + Clash/Mihomo"
-    fi
-    if echo "${currentInstallProtocolType}" | grep -q 7; then
+    if [[ "$currentInstallProtocolType" == *7* ]]; then
         echoContent green "VLESS TCP Reality: 通用订阅 + Clash/Mihomo"
     fi
-    if echo "${currentInstallProtocolType}" | grep -q 8; then
+    if [[ "$currentInstallProtocolType" == *8* ]]; then
         echoContent green "VLESS XHTTP: 通用订阅 + Mihomo"
     fi
-    if echo "${currentInstallProtocolType}" | grep -q 9; then
+    if [[ "$currentInstallProtocolType" == *9* ]]; then
         echoContent green "Hysteria2: 通用订阅 + Clash/Mihomo"
     fi
     echoContent yellow "订阅只在菜单中显示，不生成公网订阅 URL。"
 }
 
 xray_agent_subscription_next_custom_rule_id() {
-    xray_agent_subscription_rule_presets | awk -F '|' '
+    local presets
+    presets="$(xray_agent_subscription_rule_presets)" || return 1
+    awk -F '|' '
         $1 ~ /^[0-9]+$/ && $1 > max_id { max_id = $1 }
         END { print max_id + 1 }
-    '
+    ' <<<"${presets}"
 }
 
-xray_agent_subscription_ensure_custom_rules_file() {
-    local custom_rules_file custom_rules_dir
-    custom_rules_file="$(xray_agent_subscription_custom_rules_file)"
-    custom_rules_dir="$(dirname "${custom_rules_file}")"
-    mkdir -p "${custom_rules_dir}"
-    if [[ ! -f "${custom_rules_file}" ]]; then
-        printf '{\n  "rules": []\n}\n' >"${custom_rules_file}"
-    fi
-    if ! jq -e '.rules | type == "array"' "${custom_rules_file}" >/dev/null 2>&1; then
-        echoContent red " ---> 自定义规则文件格式错误: ${custom_rules_file}"
-        return 1
-    fi
-}
-
-xray_agent_subscription_append_custom_rule() {
+xray_agent_subscription_append_custom_rule() (
     local id="$1"
     local name="$2"
     local behavior="$3"
     local format="$4"
     local url="$5"
     local target="$6"
-    local custom_rules_file temp_file
-
-    xray_agent_subscription_ensure_custom_rules_file || return 1
+    local custom_rules_file temp_file source=/dev/null
     custom_rules_file="$(xray_agent_subscription_custom_rules_file)"
-    temp_file="$(mktemp)"
-    if jq \
+    mkdir -p -- "${custom_rules_file%/*}" || return 1
+    exec 9<"${custom_rules_file%/*}" || return 1
+    flock -x 9 || return 1
+    if [[ -e "${custom_rules_file}" || -L "${custom_rules_file}" ]]; then
+        xray_agent_subscription_validate_rules_file "${custom_rules_file}" || return 1
+        source="${custom_rules_file}"
+    fi
+    temp_file="$(mktemp "${custom_rules_file}.XXXXXX")" || return 1
+    if ! jq -s \
         --argjson id "${id}" \
         --arg label "自定义 ${name}" \
         --arg name "${name}" \
@@ -655,7 +333,7 @@ xray_agent_subscription_append_custom_rule() {
         --arg format "${format}" \
         --arg url "${url}" \
         --arg target "${target}" \
-        '.rules += [{
+        '.[0] | .rules += [{
             id: $id,
             label: $label,
             name: $name,
@@ -664,13 +342,13 @@ xray_agent_subscription_append_custom_rule() {
             url: $url,
             target: $target
         }]' \
-        "${custom_rules_file}" >"${temp_file}"; then
-        mv "${temp_file}" "${custom_rules_file}"
-    else
-        rm -f "${temp_file}"
+        "${source}" >"${temp_file}" ||
+        ! xray_agent_subscription_validate_rules_file "${temp_file}" ||
+        ! mv -fT -- "${temp_file}" "${custom_rules_file}"; then
+        rm -f -- "${temp_file}"
         return 1
     fi
-}
+)
 
 xray_agent_subscription_add_custom_rule() {
     local name behavior format url target next_id
@@ -702,7 +380,7 @@ xray_agent_subscription_add_custom_rule() {
         return 1
     fi
 
-    next_id="$(xray_agent_subscription_next_custom_rule_id)"
+    next_id="$(xray_agent_subscription_next_custom_rule_id)" || return 1
     xray_agent_subscription_append_custom_rule "${next_id}" "${name}" "${behavior}" "${format}" "${url}" "${target}" || return 1
     echoContent green " ---> 已保存自定义规则: ${name}"
     echoContent yellow " ---> 文件: $(xray_agent_subscription_custom_rules_file)"
@@ -732,3 +410,6 @@ xray_agent_subscription_menu() {
         *) echoContent red " ---> 选择错误" ;;
     esac
 }
+            if [[ -n "${RealityMldsa65Seed:-}" ]]; then
+                echoContent yellow " ---> Mihomo 订阅不含 ML-DSA-65 验证公钥，需要该校验时请使用支持 pqv 的通用链接。" >&2
+            fi

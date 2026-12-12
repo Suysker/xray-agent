@@ -11,15 +11,15 @@ xray_agent_egress_policy_path() {
 }
 
 xray_agent_routing_config_path() {
-    printf '%s09_routing.json\n' "${configPath}"
+    printf '%s/09_routing.json\n' "${configPath%/}"
 }
 
 xray_agent_outbounds_config_path() {
-    printf '%s10_outbounds.json\n' "${configPath}"
+    printf '%s/10_outbounds.json\n' "${configPath%/}"
 }
 
 xray_agent_dns_config_path() {
-    printf '%s11_dns.json\n' "${configPath}"
+    printf '%s/11_dns.json\n' "${configPath%/}"
 }
 
 xray_agent_domain_matches_json() {
@@ -93,54 +93,58 @@ xray_agent_egress_default_policy_json() {
 }
 
 xray_agent_egress_policy_normalize_json() {
-    local policy_json="$1"
-    jq -c '
-      .defaultPreference = (.defaultPreference // "ipv4")
-      | .rules = [
-          .rules[]?
-          | .preference = (.preference // "ipv4")
-          | .match.domain = ((.match.domain // []) | unique)
-          | .match.ip = ((.match.ip // []) | unique)
-          | .match |= with_entries(select(.value | length > 0))
-        ]
-    ' <<<"${policy_json}"
+    jq -sce --argjson version "${XRAY_AGENT_EGRESS_POLICY_SCHEMA_VERSION}" '
+      def valid_preference: . == "ipv4" or . == "ipv6";
+      def valid_match:
+        type == "object" and (keys - ["domain","ip"] | length == 0)
+        and all(.[]; type == "array" and all(.[]; type == "string" and length > 0))
+        and any(.[]; length > 0);
+      select(length == 1) | .[0]
+      | select(.schemaVersion == $version
+          and (keys - ["schemaVersion","defaultTcpEgress","defaultPreference","defaultUdpEgress","rules"] | length == 0)
+          and (.defaultTcpEgress | type == "string")
+          and (.defaultUdpEgress | type == "string")
+          and ((has("defaultPreference") | not) or (.defaultPreference | valid_preference))
+          and (.rules | type == "array")
+          and (.rules | length == (unique_by(.id) | length))
+          and all(.rules[];
+            (keys - ["id","match","tcpEgress","preference","udpEgress"] | length == 0)
+            and (.id | type == "string" and test("^[a-z0-9][a-z0-9._-]*$"))
+            and (.match | valid_match)
+            and (.tcpEgress | type == "string")
+            and (.udpEgress | type == "string")
+            and ((has("preference") | not) or (.preference | valid_preference))))
+      | .defaultPreference //= "ipv4"
+      | .rules[] |= (
+          .preference //= "ipv4"
+          | .match |= with_entries(select(.value | length > 0) | .value |= unique)
+        )
+    ' <<<"$1"
+}
+
+xray_agent_egress_validate_targets() {
+    local catalog_json
+    catalog_json="$(xray_agent_egress_catalog_json)" || return 1
+    jq -e --argjson catalog "${catalog_json}" '
+      all(.defaultTcpEgress,.defaultUdpEgress,.rules[].tcpEgress,.rules[].udpEgress;
+        . as $id | $id == "blackhole-out" or any($catalog.egresses[]; .id == $id and .available))
+    ' <<<"$1" >/dev/null
 }
 
 xray_agent_egress_policy_validate_json() {
-    local policy_json="$1"
-    local normalized_json catalog_json
-    normalized_json="$(xray_agent_egress_policy_normalize_json "${policy_json}")" || return 1
-    catalog_json="$(xray_agent_egress_catalog_json)" || return 1
-    jq -e --argjson catalog "${catalog_json}" '
-      def available($id):
-        $id == "blackhole-out" or any($catalog.egresses[]; .id == $id and .available == true);
-      (.schemaVersion == 2)
-      and ((keys - ["schemaVersion","defaultTcpEgress","defaultPreference","defaultUdpEgress","rules"]) | length == 0)
-      and (.defaultTcpEgress | type == "string" and available(.))
-      and (.defaultPreference == "ipv4" or .defaultPreference == "ipv6")
-      and (.defaultUdpEgress | type == "string" and available(.))
-      and (.rules | type == "array")
-      and (([.rules[].id] | length) == ([.rules[].id] | unique | length))
-      and all(.rules[];
-        ((keys - ["id","match","tcpEgress","preference","udpEgress"]) | length == 0)
-        and (.id | type == "string" and test("^[a-z0-9][a-z0-9._-]*$"))
-        and (.match | type == "object")
-        and ((.match | keys) - ["domain","ip"] | length == 0)
-        and ((.match.domain // []) | type == "array" and all(.[]; type == "string" and length > 0))
-        and ((.match.ip // []) | type == "array" and all(.[]; type == "string" and length > 0))
-        and ((((.match.domain // []) | length) + ((.match.ip // []) | length)) > 0)
-        and (.tcpEgress | type == "string" and available(.))
-        and (.preference == "ipv4" or .preference == "ipv6")
-        and (.udpEgress | type == "string" and available(.))
-      )
-    ' <<<"${normalized_json}" >/dev/null
+    local normalized_json
+    normalized_json="$(xray_agent_egress_policy_normalize_json "$1")" || return 1
+    xray_agent_egress_validate_targets "${normalized_json}"
 }
 
 xray_agent_egress_policy_read() {
-    local policy_path
+    local policy_path policy_json
     policy_path="$(xray_agent_egress_policy_path)"
-    [[ -r "${policy_path}" ]] || return 1
-    jq -c . "${policy_path}"
+    if [[ ! -f "${policy_path}" ]] || ! policy_json="$(cat -- "${policy_path}")" ||
+        ! xray_agent_egress_policy_normalize_json "${policy_json}"; then
+        echoContent red " ---> ${policy_path} 缺失或损坏，请先恢复有效策略或备份后重新安装" >&2
+        return 1
+    fi
 }
 
 xray_agent_routing_rule_json() {
@@ -205,40 +209,24 @@ xray_agent_outbounds_json_for_policy() {
 xray_agent_routing_dns_json_for_policy() {
     local dns_path
     dns_path="$(xray_agent_dns_config_path)"
-    if [[ -r "${dns_path}" ]]; then
-        jq -c '.dns = ((.dns // {}) + {queryStrategy:"UseIP"})' "${dns_path}"
+    if [[ -e "${dns_path}" || -L "${dns_path}" ]]; then
+        [[ -f "${dns_path}" ]] || return 1
+        jq -sce '
+          select(length == 1) | .[0] | select(.dns | type == "object")
+          | .dns.queryStrategy = "UseIP"
+          | if .dns | has("servers") then select(.dns.servers | type == "array")
+            else .dns.servers = ["localhost"] end
+        ' "${dns_path}"
     else
         jq -nc '{dns:{servers:["localhost"],queryStrategy:"UseIP"}}'
     fi
-}
-
-xray_agent_routing_staged_config_test() {
-    local routing_json="$1"
-    local outbounds_json="$2"
-    local dns_json="$3"
-    local staged_dir
-    [[ "${XRAY_AGENT_SKIP_XRAY_CONFIG_TEST:-false}" == "true" ]] && return 0
-    declare -F xray_agent_xray_binary_ready >/dev/null 2>&1 || return 0
-    xray_agent_xray_binary_ready || return 0
-    staged_dir="$(mktemp -d)"
-    if [[ -d "${configPath}" ]]; then
-        cp -a "${configPath}." "${staged_dir}/"
-    fi
-    printf '%s\n' "${routing_json}" | jq . >"${staged_dir}/09_routing.json"
-    printf '%s\n' "${outbounds_json}" | jq . >"${staged_dir}/10_outbounds.json"
-    printf '%s\n' "${dns_json}" | jq . >"${staged_dir}/11_dns.json"
-    if ! "${ctlPath}" run -test -confdir "${staged_dir}" >/tmp/xray-agent-egress-test.log 2>&1; then
-        rm -rf -- "${staged_dir}"
-        return 1
-    fi
-    rm -rf -- "${staged_dir}"
 }
 
 xray_agent_routing_documents_json() {
     local policy_json="$1"
     local normalized_json routing_rules_json outbounds_json dns_json routing_json outbounds_file_json
     normalized_json="$(xray_agent_egress_policy_normalize_json "${policy_json}")" || return 1
-    xray_agent_egress_policy_validate_json "${normalized_json}" || return 1
+    xray_agent_egress_validate_targets "${normalized_json}" || return 1
     routing_rules_json="$(xray_agent_routing_rules_json_for_policy "${normalized_json}")" || return 1
     outbounds_json="$(xray_agent_outbounds_json_for_policy "${normalized_json}")" || return 1
     dns_json="$(xray_agent_routing_dns_json_for_policy)" || return 1
@@ -252,147 +240,115 @@ xray_agent_routing_documents_json() {
         '{policy:$policy,routing:$routing,outbounds:$outbounds,dns:$dns}'
 }
 
-xray_agent_routing_restore_transaction_target() {
-    local transaction_dir="$1"
-    local name="$2"
-    local target_path="$3"
-    if [[ -e "${transaction_dir}/original-${name}" ]]; then
-        cp -a "${transaction_dir}/original-${name}" "${target_path}"
-    else
-        rm -f -- "${target_path}"
-    fi
-}
-
-xray_agent_routing_apply_policy_json() {
-    local policy_json="$1"
-    local documents_json normalized_json dns_json routing_json outbounds_file_json
-    local policy_path routing_path outbounds_path dns_path transaction_dir previous_network_json
-    documents_json="$(xray_agent_routing_documents_json "${policy_json}")" || return 1
-    normalized_json="$(jq -c '.policy' <<<"${documents_json}")"
-    routing_json="$(jq -c '.routing' <<<"${documents_json}")"
-    outbounds_file_json="$(jq -c '.outbounds' <<<"${documents_json}")"
-    dns_json="$(jq -c '.dns' <<<"${documents_json}")"
-    xray_agent_routing_staged_config_test "${routing_json}" "${outbounds_file_json}" "${dns_json}" || return 1
-
-    policy_path="$(xray_agent_egress_policy_path)"
-    routing_path="$(xray_agent_routing_config_path)"
-    outbounds_path="$(xray_agent_outbounds_config_path)"
-    dns_path="$(xray_agent_dns_config_path)"
-    mkdir -p "$(dirname "${policy_path}")" "${configPath}"
-    transaction_dir="$(mktemp -d "$(dirname "${policy_path}")/.egress-apply.XXXXXX")"
-    if ! printf '%s\n' "${normalized_json}" | jq . >"${transaction_dir}/egress-policy.json" ||
-        ! printf '%s\n' "${routing_json}" | jq . >"${transaction_dir}/09_routing.json" ||
-        ! printf '%s\n' "${outbounds_file_json}" | jq . >"${transaction_dir}/10_outbounds.json" ||
-        ! printf '%s\n' "${dns_json}" | jq . >"${transaction_dir}/11_dns.json"; then
-        rm -rf -- "${transaction_dir}"
-        return 1
-    fi
-    [[ -e "${policy_path}" ]] && cp -a "${policy_path}" "${transaction_dir}/original-egress-policy.json"
-    [[ -e "${routing_path}" ]] && cp -a "${routing_path}" "${transaction_dir}/original-09_routing.json"
-    [[ -e "${outbounds_path}" ]] && cp -a "${outbounds_path}" "${transaction_dir}/original-10_outbounds.json"
-    [[ -e "${dns_path}" ]] && cp -a "${dns_path}" "${transaction_dir}/original-11_dns.json"
-
-    previous_network_json="$(xray_agent_network_policy_current_json)" || {
-        rm -rf -- "${transaction_dir}"
+xray_agent_routing_apply_policy_json() (
+    local policy_json="$1" reason="${2:-}"
+    local documents stage path field name initial_state= previous_network ownership_path
+    local switching=false reloading=false failed=false
+    local -A targets=(
+        [policy]="$(xray_agent_egress_policy_path)"
+        [routing]="$(xray_agent_routing_config_path)"
+        [outbounds]="$(xray_agent_outbounds_config_path)"
+        [dns]="$(xray_agent_dns_config_path)"
+    )
+    ownership_path="$(xray_agent_network_policy_state_path)"
+    documents="$(xray_agent_routing_documents_json "${policy_json}")" || {
+        echoContent red " ---> 出口策略、可用出口或 DNS 配置校验失败，未修改配置" >&2
         return 1
     }
-    if ! xray_agent_network_policy_reconcile_egress_policy "${normalized_json}"; then
-        rm -rf -- "${transaction_dir}"
-        return 1
+    policy_json="$(jq -c '.policy' <<<"${documents}")" || return 1
+    previous_network="$(xray_agent_network_policy_current_json)" || return 1
+    if [[ -n "${reason}" ]]; then
+        initial_state="$(systemctl show -p ActiveState --value xray.service)" || return 1
+        [[ "${initial_state}" =~ ^(active|inactive|failed)$ ]] || return 1
+        xray_agent_backup_create "${reason}" true >/dev/null || return 1
     fi
+    mkdir -p "${targets[policy]%/*}" "${configPath}" || return 1
+    stage="$(mktemp -d "${targets[policy]%/*}/.egress-apply.XXXXXX")" || return 1
+    trap 'exit 1' HUP INT TERM
+    trap '
+        trap "" HUP INT TERM
+        if [[ "${switching}" == true ]]; then
+            for path in "${targets[@]}"; do
+                name="${path##*/}"
+                if [[ -f "${stage}/original/${name}" ]]; then
+                    cp -a -- "${stage}/original/${name}" "${path}" || failed=true
+                else
+                    rm -f -- "${path}" || failed=true
+                fi
+            done
+            xray_agent_network_policy_reconcile_json "${previous_network}" || failed=true
+            if [[ "${failed}" == false ]]; then
+                if [[ -f "${stage}/original/${ownership_path##*/}" ]]; then
+                    cp -a -- "${stage}/original/${ownership_path##*/}" "${ownership_path}" || failed=true
+                else
+                    rm -f -- "${ownership_path}" || failed=true
+                fi
+            fi
+            if [[ "${reloading}" == true && "${failed}" == false ]]; then
+                systemctl reset-failed xray.service || echoContent yellow " ---> 无法重置服务失败计数" >&2
+                reloadCore || failed=true
+            fi
+            if [[ "${failed}" == true ]]; then
+                echoContent red " ---> 出口策略回滚不完整，恢复文件保留在 ${stage}/original" >&2
+                exit 1
+            fi
+            echoContent red " ---> 出口策略应用失败，已恢复原配置" >&2
+        fi
+        rm -rf -- "${stage}"
+    ' EXIT
 
-    if ! mv "${transaction_dir}/egress-policy.json" "${policy_path}" ||
-        ! mv "${transaction_dir}/09_routing.json" "${routing_path}" ||
-        ! mv "${transaction_dir}/10_outbounds.json" "${outbounds_path}" ||
-        ! mv "${transaction_dir}/11_dns.json" "${dns_path}"; then
-        xray_agent_routing_restore_transaction_target "${transaction_dir}" egress-policy.json "${policy_path}"
-        xray_agent_routing_restore_transaction_target "${transaction_dir}" 09_routing.json "${routing_path}"
-        xray_agent_routing_restore_transaction_target "${transaction_dir}" 10_outbounds.json "${outbounds_path}"
-        xray_agent_routing_restore_transaction_target "${transaction_dir}" 11_dns.json "${dns_path}"
-        xray_agent_network_policy_reconcile_json "${previous_network_json}" || true
-        rm -rf -- "${transaction_dir}"
-        return 1
-    fi
-    chmod 600 "${policy_path}" 2>/dev/null || true
-    rm -rf -- "${transaction_dir}"
-}
-
-xray_agent_routing_policy_is_materialized() {
-    local policy_json="$1"
-    local documents_json expected current field path
-    documents_json="$(xray_agent_routing_documents_json "${policy_json}")" || return 1
-    for field in routing outbounds dns; do
-        case "${field}" in
-            routing) path="$(xray_agent_routing_config_path)" ;;
-            outbounds) path="$(xray_agent_outbounds_config_path)" ;;
-            dns) path="$(xray_agent_dns_config_path)" ;;
-        esac
-        [[ -r "${path}" ]] || return 1
-        expected="$(jq -S -c ".${field}" <<<"${documents_json}")" || return 1
-        current="$(jq -S -c . "${path}")" || return 1
-        [[ "${expected}" == "${current}" ]] || return 1
+    mkdir "${stage}/original" "${stage}/conf" || return 1
+    cp -a -- "${configPath%/}/." "${stage}/conf/" || return 1
+    for path in "${targets[@]}" "${ownership_path}"; do
+        [[ ! -L "${path}" ]] || return 1
+        [[ -e "${path}" ]] || continue
+        [[ -f "${path}" ]] && cp -a -- "${path}" "${stage}/original/" || return 1
     done
-}
-
-xray_agent_egress_reconcile_current_policy() {
-    local reload_service="${1:-false}"
-    local policy_json
-    policy_json="$(xray_agent_egress_policy_read)" || return 0
-    xray_agent_egress_policy_validate_json "${policy_json}" || return 1
-    xray_agent_routing_policy_is_materialized "${policy_json}" && return 0
-    if declare -F xray_agent_backup_create >/dev/null 2>&1; then
-        xray_agent_backup_create egress-policy-reconcile true >/dev/null || return 1
+    for field in "${!targets[@]}"; do
+        name="${targets[${field}]##*/}"
+        jq -e ".${field}" <<<"${documents}" >"${stage}/${name}" || return 1
+        if [[ "${field}" != policy ]]; then
+            mv -fT -- "${stage}/${name}" "${stage}/conf/${name}" || return 1
+        fi
+    done
+    chmod 600 "${stage}/egress-policy.json" || return 1
+    xray_agent_staged_config_test "${stage}/conf" || return 1
+    xray_agent_network_policy_reconcile_egress_policy "${policy_json}" || return 1
+    switching=true
+    for field in routing outbounds dns; do
+        path="${targets[${field}]}"
+        mv -fT -- "${stage}/conf/${path##*/}" "${path}" || return 1
+    done
+    mv -fT -- "${stage}/egress-policy.json" "${targets[policy]}" || return 1
+    if [[ "${initial_state}" == active ]]; then
+        reloading=true
+        reloadCore || return 1
     fi
-    xray_agent_routing_apply_policy_json "${policy_json}" || return 1
-    echoContent green " ---> 已从 egress-policy.json 重新生成 Xray 出站和路由"
-    if [[ "${reload_service}" == "true" ]] && declare -F xray_agent_refresh_xray_service >/dev/null 2>&1; then
-        xray_agent_refresh_xray_service || return 1
-    fi
-}
+    switching=false
+)
 
 xray_agent_egress_ensure_policy() {
-    local policy_json
-    if policy_json="$(xray_agent_egress_policy_read 2>/dev/null)"; then
-        xray_agent_egress_policy_validate_json "${policy_json}"
-        return $?
+    local path policy_json ownership
+    for path in "$(xray_agent_egress_policy_path)" "$(xray_agent_routing_config_path)" \
+        "$(xray_agent_outbounds_config_path)" "$(xray_agent_dns_config_path)"; do
+        if [[ -e "${path}" || -L "${path}" ]]; then
+            policy_json="$(xray_agent_egress_policy_read)" || return 1
+            xray_agent_routing_apply_policy_json "${policy_json}"
+            return
+        fi
+    done
+    ownership="$(xray_agent_network_policy_current_json)" || return 1
+    if ! jq -e '.rules == []' <<<"${ownership}" >/dev/null; then
+        echoContent red " ---> 已有项目网络规则但缺少出口策略，请先恢复备份" >&2
+        return 1
     fi
     policy_json="$(xray_agent_egress_default_policy_json)" || return 1
     xray_agent_routing_apply_policy_json "${policy_json}"
 }
 
-xray_agent_default_outbounds_json() {
-    local policy_json
-    xray_agent_egress_ensure_policy || return 1
-    policy_json="$(xray_agent_egress_policy_read)" || return 1
-    xray_agent_outbounds_json_for_policy "${policy_json}"
-}
-
-xray_agent_default_routing_rules_json() {
-    local policy_json
-    xray_agent_egress_ensure_policy || return 1
-    policy_json="$(xray_agent_egress_policy_read)" || return 1
-    xray_agent_routing_rules_json_for_policy "${policy_json}"
-}
-
-xray_agent_default_routing_domain_strategy() {
-    printf 'IPOnDemand\n'
-}
-
-xray_agent_default_dns_query_strategy() {
-    printf 'UseIP\n'
-}
-
-xray_agent_default_dns_servers_json() {
-    jq -nc '["localhost"]'
-}
-
 xray_agent_routing_status_summary() {
-    local policy_json rule_count
+    local policy_json="$1" rule_count
     echoContent skyBlue "-------------------------出口策略状态-----------------------------"
-    if ! policy_json="$(xray_agent_egress_policy_read 2>/dev/null)"; then
-        echoContent yellow "尚未建立 egress-policy.json"
-        return 0
-    fi
     rule_count="$(jq -r '.rules | length' <<<"${policy_json}")"
     echoContent yellow "TCP默认: $(jq -r '.defaultTcpEgress' <<<"${policy_json}")"
     echoContent yellow "UDP默认: $(jq -r '.defaultUdpEgress' <<<"${policy_json}")"
@@ -439,33 +395,15 @@ xray_agent_egress_select_preference() {
     esac
 }
 
-xray_agent_routing_apply_interactive_policy() {
-    local policy_json="$1"
-    local reason="$2"
-    xray_agent_egress_policy_validate_json "${policy_json}" || {
-        echoContent red " ---> 策略校验失败，未修改配置"
-        return 1
-    }
-    if declare -F xray_agent_backup_create >/dev/null 2>&1; then
-        xray_agent_backup_create "${reason}" true >/dev/null || return 1
-    fi
-    xray_agent_routing_apply_policy_json "${policy_json}" || {
-        echoContent red " ---> 策略应用失败，旧配置保持不变"
-        return 1
-    }
-    reloadCore
-}
-
 xray_agent_default_egress_menu() {
     local selected policy_json
     xray_agent_tool_status_header "默认 Xray 出站"
-    xray_agent_egress_ensure_policy || return 1
-    xray_agent_routing_status_summary
+    policy_json="$(xray_agent_egress_policy_read)" || return 1
+    xray_agent_routing_status_summary "${policy_json}"
     echoContent yellow "1.设置默认出口（同时应用于 TCP/UDP）"
     echoContent yellow "2.单独设置 UDP 出口（高级）"
     echoContent yellow "3.查看出口目录"
     read -r -p "请选择:" selected
-    policy_json="$(xray_agent_egress_policy_read)"
     case "${selected}" in
         1)
             xray_agent_egress_select || return 0
@@ -483,7 +421,7 @@ xray_agent_default_egress_menu() {
         *) return 0 ;;
     esac
     xray_agent_confirm_action "确认应用新的默认出口？" "n" || return 0
-    xray_agent_routing_apply_interactive_policy "${policy_json}" egress-default-change
+    xray_agent_routing_apply_policy_json "${policy_json}" egress-default-change
 }
 
 xray_agent_rule_id_valid() {
@@ -570,9 +508,8 @@ xray_agent_egress_remove_rule() {
 xray_agent_rule_egress_menu() {
     local selected policy_json candidate_json domain_list cn_status=关闭
     xray_agent_tool_status_header "Xray 规则分流"
-    xray_agent_egress_ensure_policy || return 1
-    xray_agent_routing_status_summary
-    policy_json="$(xray_agent_egress_policy_read)"
+    policy_json="$(xray_agent_egress_policy_read)" || return 1
+    xray_agent_routing_status_summary "${policy_json}"
     jq -e 'any(.rules[]; .id=="cn-egress")' <<<"${policy_json}" >/dev/null && cn_status=开启
     echoContent yellow "1.编辑 WARP 域名名单"
     echoContent yellow "2.一键开启/关闭中国大陆网站或 IP 走 WARP（当前: ${cn_status}）"
@@ -596,7 +533,7 @@ xray_agent_rule_egress_menu() {
         *) return 0 ;;
     esac
     xray_agent_confirm_action "确认应用规则变更？" "n" || return 0
-    xray_agent_routing_apply_interactive_policy "${candidate_json}" egress-rule-change
+    xray_agent_routing_apply_policy_json "${candidate_json}" egress-rule-change
 }
 
 xray_agent_blacklist_rule_json() {
@@ -608,8 +545,7 @@ xray_agent_blacklist_rule_json() {
 blacklist() {
     local selected policy_json candidate_json rule_id domain_list domains_json rule_json
     xray_agent_tool_status_header "黑名单与中国大陆 IP 阻断"
-    xray_agent_egress_ensure_policy || return 1
-    policy_json="$(xray_agent_egress_policy_read)"
+    policy_json="$(xray_agent_egress_policy_read)" || return 1
     echoContent yellow "1.新增或替换域名黑名单"
     echoContent yellow "2.删除规则"
     echoContent yellow "3.查看黑名单"
@@ -635,7 +571,7 @@ blacklist() {
         *) return 0 ;;
     esac
     xray_agent_confirm_action "确认应用黑名单变更？" "n" || return 0
-    xray_agent_routing_apply_interactive_policy "${candidate_json}" blacklist-change
+    xray_agent_routing_apply_policy_json "${candidate_json}" blacklist-change
 }
 
 ipv6Routing() {

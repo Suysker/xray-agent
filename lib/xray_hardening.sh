@@ -7,23 +7,23 @@ fi
 XRAY_AGENT_XHTTP_VISION_FLOW="xtls-rprx-vision"
 
 xray_agent_xray_current_release_channel() {
-    local version tag response_file prerelease
+    local version response_file prerelease
     version="$(xray_agent_xray_version_number 2>/dev/null || true)"
     [[ -n "${version}" ]] || {
         printf 'unknown\n'
         return 0
     }
-    tag="v${version}"
-
-    if [[ -n "${XRAY_AGENT_TEST_RELEASES_JSON:-}" ]]; then
-        prerelease="$(printf '%s\n' "${XRAY_AGENT_TEST_RELEASES_JSON}" | jq -r --arg tag "${tag}" '.[]? | select(.tag_name == $tag) | .prerelease // empty' 2>/dev/null | head -1)"
-    else
-        response_file="$(mktemp)"
+    local releases="${XRAY_AGENT_TEST_RELEASES_JSON:-}"
+    if [[ -z "${releases}" ]]; then
+        response_file="$(mktemp)" || return 1
         if xray_agent_github_fetch_releases "XTLS/Xray-core" "${response_file}" >/dev/null 2>&1; then
-            prerelease="$(jq -r --arg tag "${tag}" '.[]? | select(.tag_name == $tag) | .prerelease // empty' "${response_file}" 2>/dev/null | head -1)"
+            releases="$(<"${response_file}")"
         fi
-        rm -f "${response_file:-}"
+        rm -f "${response_file}"
     fi
+    prerelease="$(jq -r --arg tag "v${version}" '
+        first(.[]? | select(.tag_name == $tag and .draft != true) | .prerelease | booleans)
+    ' <<<"${releases}")" || return 1
 
     case "${prerelease}" in
         true) printf 'prerelease\n' ;;
@@ -45,67 +45,21 @@ xray_agent_vless_encryption_enabled() {
     [[ -n "${encryption}" && "${encryption}" != "none" ]]
 }
 
-xray_agent_xhttp_inbound_path() {
-    if [[ -n "${configPath:-}" ]]; then
-        printf '%s08_VLESS_XHTTP_inbounds.json\n' "${configPath}"
-    elif declare -F xray_agent_xhttp_inbound_file >/dev/null 2>&1; then
-        xray_agent_xhttp_inbound_file
-    else
-        printf '08_VLESS_XHTTP_inbounds.json\n'
-    fi
-}
-
-xray_agent_xhttp_inbound_has_vision_flow() {
-    local inbound_file="${1:-$(xray_agent_xhttp_inbound_path)}"
-    [[ -f "${inbound_file}" ]] || return 1
-    jq -e --arg flow "${XRAY_AGENT_XHTTP_VISION_FLOW}" '
-        any(.inbounds[0].settings.clients[]?; .flow? == $flow)
-    ' "${inbound_file}" >/dev/null 2>&1
-}
-
 xray_agent_xhttp_vision_flow_for_new_config() {
-    [[ "${XRAY_AGENT_XHTTP_DISABLE_VISION_FLOW:-false}" == "true" ]] && return 0
     xray_agent_vless_encryption_enabled || return 0
     printf '%s\n' "${XRAY_AGENT_XHTTP_VISION_FLOW}"
 }
 
 xray_agent_xhttp_vision_flow_for_share() {
-    local inbound_file flow
-    inbound_file="$(xray_agent_xhttp_inbound_path)"
+    local inbound_file
+    inbound_file="$(xray_agent_xhttp_inbound_file)"
     if [[ -f "${inbound_file}" ]]; then
-        if xray_agent_xhttp_inbound_has_vision_flow "${inbound_file}"; then
-            printf '%s\n' "${XRAY_AGENT_XHTTP_VISION_FLOW}"
-        fi
-        return 0
-    fi
-    flow="$(xray_agent_xhttp_vision_flow_for_new_config)"
-    [[ -n "${flow}" ]] && printf '%s\n' "${flow}"
-}
-
-xray_agent_xhttp_vless_client_json() {
-    local uuid="$1"
-    local flow
-    flow="$(xray_agent_xhttp_vision_flow_for_share)"
-    if [[ -n "${flow}" ]]; then
-        jq -nc --arg id "${uuid}" --arg flow "${flow}" '{id:$id, flow:$flow}'
+        jq -er --arg flow "${XRAY_AGENT_XHTTP_VISION_FLOW}" '
+            if any(.inbounds[0].settings.clients[]; .flow == $flow) then $flow else "" end
+        ' "${inbound_file}"
     else
-        jq -nc --arg id "${uuid}" '{id:$id}'
+        xray_agent_xhttp_vision_flow_for_new_config
     fi
-}
-
-xray_agent_xhttp_should_validate_vision_flow() {
-    [[ "${XRAY_AGENT_XHTTP_DISABLE_VISION_FLOW:-false}" != "true" ]] &&
-        xray_agent_vless_encryption_enabled
-}
-
-xray_agent_tls_ech_enabled() {
-    [[ -n "${ECHServerKeys:-}" ]]
-}
-
-xray_agent_tls_ech_clear_for_config() {
-    ECHServerKeys=
-    ECHConfigList=
-    XRAY_AGENT_TLS_ECH_DISABLED_FOR_CONFIG=true
 }
 
 xray_agent_tls_ech_inbound_has_keys() {
@@ -117,7 +71,7 @@ xray_agent_tls_ech_inbound_has_keys() {
 xray_agent_tls_ech_configured_count() {
     local count=0
     local candidate
-    for candidate in "${configPath:-}02_VLESS_TCP_inbounds.json" "${configPath:-}09_Hysteria2_inbounds.json"; do
+    for candidate in "$(xray_agent_tls_inbound_file)" "$(xray_agent_hysteria2_inbound_file)"; do
         if xray_agent_tls_ech_inbound_has_keys "${candidate}"; then
             count=$((count + 1))
         fi
@@ -130,39 +84,9 @@ xray_agent_tls_ech_status_summary() {
     count="$(xray_agent_tls_ech_configured_count)"
     if [[ "${count}" -gt 0 ]]; then
         printf 'TLS ECH: 已启用，覆盖 %s 个 TLS/QUIC 协议入口；客户端不支持 ech 时可使用不带 ech 的分享参数\n' "${count}"
-    elif [[ "${XRAY_AGENT_TLS_ECH_DISABLED_FOR_CONFIG:-false}" == "true" ]]; then
-        printf 'TLS ECH: 已回退，当前 Xray-core 未接受生成的 ECH 配置\n'
-    elif declare -F xray_agent_xray_supports_tls_ech >/dev/null 2>&1 && xray_agent_xray_supports_tls_ech; then
-        printf 'TLS ECH: 未启用，当前配置未写入 echServerKeys\n'
     else
-        printf 'TLS ECH: 当前 Xray-core 不支持或未安装，分享不会输出 ech\n'
+        printf 'TLS ECH: 未启用，当前配置未写入 echServerKeys\n'
     fi
-}
-
-xray_agent_xhttp_finalmask_share_value() {
-    local inbound_file="${1:-$(xray_agent_xhttp_inbound_path)}"
-    [[ -n "${XHTTPFinalmaskURI:-}" && -f "${inbound_file}" ]] || return 0
-    jq -e '.inbounds[0].streamSettings.finalmask? | type == "object"' "${inbound_file}" >/dev/null 2>&1 || return 0
-    printf '%s\n' "${XHTTPFinalmaskURI}"
-}
-
-xray_agent_hysteria2_hop_redirect_plan_json() {
-    local ports="$1"
-    local listen_port="${2:-443}"
-    local item dport
-    local -a items
-    [[ -n "${ports}" ]] || {
-        jq -nc --argjson listenPort "${listen_port}" '{listen_port:$listenPort, items:[]}'
-        return 0
-    }
-    IFS=',' read -r -a items <<<"${ports}"
-    {
-        for item in "${items[@]}"; do
-            [[ -n "${item}" ]] || continue
-            dport="${item/-/:}"
-            jq -nc --arg spec "${item}" --arg dport "${dport}" --argjson listenPort "${listen_port}" '{spec:$spec, dport:$dport, listen_port:$listenPort}'
-        done
-    } | jq -s --argjson listenPort "${listen_port}" '{listen_port:$listenPort, items:.}'
 }
 
 xray_agent_reality_tls_ping_address() {
@@ -183,141 +107,60 @@ xray_agent_reality_tls_ping_address() {
     fi
 }
 
-xray_agent_reality_tls_ping_host() {
-    xray_agent_reality_tls_ping_address "$@"
-}
-
 xray_agent_reality_tls_ping_output() {
-    local target="$1"
-    local address
-    if [[ -n "${XRAY_AGENT_TEST_TLS_PING_OUTPUT:-}" ]]; then
-        printf '%s\n' "${XRAY_AGENT_TEST_TLS_PING_OUTPUT}"
-        return 0
-    fi
-    address="$(xray_agent_reality_tls_ping_address "${target}")"
-    [[ -n "${address}" && -x "${ctlPath:-}" ]] || return 1
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 10 "${ctlPath}" tls ping "${address}" 2>/dev/null
+    local address output
+    if [[ -v XRAY_AGENT_TEST_REALITY_TLS_PING_OUTPUT ]]; then
+        output="${XRAY_AGENT_TEST_REALITY_TLS_PING_OUTPUT}"
     else
-        "${ctlPath}" tls ping "${address}" 2>/dev/null
+        address="$(xray_agent_reality_tls_ping_address "$1")"
+        [[ -n "${address}" && -x "${ctlPath:-}" ]] || return 1
+        output="$(timeout 15 "${ctlPath}" tls ping "${address}" 2>&1)" || return 1
     fi
+    awk '
+        /^Using IP:/ { print }
+        /^Pinging with SNI/ { with_sni=1 }
+        with_sni { print }
+        with_sni && /^Handshake succeeded/ { success=1 }
+        END { exit !success }
+    ' <<<"${output}"
 }
 
 xray_agent_reality_tls_ping_certificate_length_from_output() {
-    awk '
-        BEGIN { IGNORECASE = 1 }
-        /Certificate chain/ && /total length/ {
-            line = $0
-            sub(/^.*total length[^0-9]*/, "", line)
-            sub(/[^0-9].*$/, "", line)
-            if (line != "") {
-                last = line
-            }
-        }
-        END {
-            if (last != "") {
-                print last
-            }
-        }
-    '
-}
-
-xray_agent_reality_tls_ping_supports_mlkem_from_output() {
-    awk '
-        BEGIN { IGNORECASE = 1 }
-        /TLS Post-Quantum key exchange:/ { line = $0 }
-        END {
-            normalized = line
-            gsub(/[[:space:]-]/, "", normalized)
-            if (normalized ~ /X25519MLKEM768/ || normalized ~ /MLKEM768/) {
-                exit 0
-            }
-            exit 1
-        }
-    '
+    awk '/Certificate chain.*total length:/ && $5 ~ /^[0-9]+$/ { length_bytes = $5 }
+         END { if (length_bytes != "") print length_bytes }'
 }
 
 xray_agent_reality_target_pq_status_json() {
-    local target="$1"
-    local output cert_length mlkem mldsa summary reason
-    if ! output="$(xray_agent_reality_tls_ping_output "${target}")"; then
-        jq -nc '{tls_ping:"failed", certificate_length:null, x25519mlkem768:false, mldsa65_allowed:false, summary:"unknown", reason:"Xray 官方 TLS 检查失败"}'
-        return 0
+    local target="$1" output version exchange cert_length
+    if [[ "$target" == "${XRAY_AGENT_REALITY_TLS_PING_TARGET:-}" && -n "${XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS:-}" ]]; then
+        output="$XRAY_AGENT_REALITY_TLS_PING_OUTPUT"
+    elif ! output="$(xray_agent_reality_tls_ping_output "$target")"; then
+        output=
     fi
-
-    cert_length="$(printf '%s\n' "${output}" | xray_agent_reality_tls_ping_certificate_length_from_output)"
-    if printf '%s\n' "${output}" | xray_agent_reality_tls_ping_supports_mlkem_from_output; then
-        mlkem=true
-    else
-        mlkem=false
-    fi
-
-    if [[ -n "${cert_length}" && "${cert_length}" -ge 3500 ]]; then
-        mldsa=true
-        if [[ "${mlkem}" == "true" ]]; then
-            summary="complete"
-            reason="目标站点支持 X25519MLKEM768，且证书链长度达到 3500+"
-        else
-            summary="partial"
-            reason="证书链长度达到 3500+，但未检测到 X25519MLKEM768"
-        fi
-    elif [[ -n "${cert_length}" ]]; then
-        mldsa=false
-        summary="unsuitable"
-        reason="证书链长度低于 3500，不启用 pqv"
-    else
-        mldsa=false
-        summary="unknown"
-        reason="certificate chain length was not detected"
-    fi
-
-    jq -nc \
-        --argjson certLength "$(if [[ -n "${cert_length}" ]]; then printf '%s' "${cert_length}"; else printf 'null'; fi)" \
-        --argjson mlkem "${mlkem}" \
-        --argjson mldsa "${mldsa}" \
-        --arg summary "${summary}" \
-        --arg reason "${reason}" \
-        '{tls_ping:"ok", certificate_length:$certLength, x25519mlkem768:$mlkem, mldsa65_allowed:$mldsa, summary:$summary, reason:$reason}'
-}
-
-xray_agent_reality_target_certificate_length() {
-    local status_json
-    status_json="$(xray_agent_reality_target_pq_status_json "$1")"
-    printf '%s\n' "${status_json}" | jq -r '.certificate_length // empty'
-}
-
-xray_agent_reality_target_supports_x25519mlkem768() {
-    local status_json
-    status_json="$(xray_agent_reality_target_pq_status_json "$1")"
-    [[ "$(printf '%s\n' "${status_json}" | jq -r '.x25519mlkem768')" == "true" ]]
-}
-
-xray_agent_reality_target_allows_mldsa65() {
-    local status_json
-    status_json="$(xray_agent_reality_target_pq_status_json "$1")"
-    [[ "$(printf '%s\n' "${status_json}" | jq -r '.mldsa65_allowed')" == "true" ]]
+    version="$(xray_agent_reality_tls_ping_field 'TLS Version' "$output")"
+    exchange="$(xray_agent_reality_tls_ping_field 'TLS Post-Quantum key exchange' "$output")"
+    cert_length="$(xray_agent_reality_tls_ping_certificate_length_from_output <<<"$output")"
+    jq -nc --arg version "$version" --arg exchange "$exchange" --argjson bytes "${cert_length:-null}" '
+        ($exchange == "true (X25519MLKEM768)") as $hybrid
+        | {certificate_length:$bytes, x25519mlkem768:$hybrid, exchange:$exchange}
+        + (if $version != "TLS 1.3" then {summary:"unknown", reason:"未确认 TLS 1.3 握手"}
+           elif $bytes == null then {summary:"unknown", reason:"未识别证书链长度"}
+           elif $bytes <= 3500 then {summary:"unsuitable", reason:"证书链长度须大于 3500 字节"}
+           elif $hybrid then {summary:"complete", reason:"满足签名和 X25519MLKEM768 条件"}
+           else {summary:"partial", reason:"满足签名条件，未确认 X25519MLKEM768"} end)
+        | .mldsa65_allowed = (.summary == "complete" or .summary == "partial")'
 }
 
 xray_agent_reality_target_pq_summary() {
-    local target="$1"
-    local status_json summary cert_length reason
-    [[ -n "${target}" ]] || return 0
-    status_json="$(xray_agent_reality_target_pq_status_json "${target}")"
-    summary="$(printf '%s\n' "${status_json}" | jq -r '.summary')"
-    cert_length="$(printf '%s\n' "${status_json}" | jq -r '.certificate_length // "未知"')"
-    reason="$(printf '%s\n' "${status_json}" | jq -r '.reason')"
-    case "${summary}" in
-        complete)
-            printf 'Reality 后量子增强: 完整条件满足，证书链长度=%s，支持 X25519MLKEM768，已启用 pqv\n' "${cert_length}"
-            ;;
-        partial)
-            printf 'Reality 后量子增强: 部分可用，证书链长度=%s，已启用 pqv；未检测到 X25519MLKEM768\n' "${cert_length}"
-            ;;
-        unsuitable)
-            printf 'Reality 后量子增强: 未启用 pqv，证书链长度=%s，低于 3500；基础 Reality 不受影响\n' "${cert_length}"
-            ;;
-        *)
-            printf 'Reality 后量子增强: 未完成目标站点检查，%s\n' "${reason}"
-            ;;
-    esac
+    [[ -n "$1" ]] || return 0
+    local configured=未配置 status_json
+    if [[ -n "${RealityMldsa65Seed:-}" ]]; then
+        configured=已配置
+        if ! xray_agent_reality_mldsa65_verify_value >/dev/null; then
+            configured="配置异常，无法导出 pqv"
+        fi
+    fi
+    status_json="$(xray_agent_reality_target_pq_status_json "$1")" || return 1
+    jq -r --arg state "$configured" '
+        "Reality 目标：\(.reason)，证书链长度=\(.certificate_length // "未知")，密钥交换=\(if .exchange == "" then "未知" else .exchange end)；服务端 ML-DSA-65：\($state)"' <<<"$status_json"
 }

@@ -1,3 +1,4 @@
+import http.client
 import ipaddress
 import json
 import pathlib
@@ -58,13 +59,10 @@ def request_tcp(host):
     connection, _, _ = socks_connection(1, host, 19082)
     with connection:
         connection.sendall(b"GET / HTTP/1.0\r\nHost: test\r\n\r\n")
-        response = b""
-        while True:
-            chunk = connection.recv(4096)
-            if not chunk:
-                break
-            response += chunk
-        return response.split(b"\r\n\r\n", 1)[1].decode()
+        with http.client.HTTPResponse(connection) as response:
+            response.begin()
+            assert response.status == 200, response.status
+            return response.read().decode()
 
 
 def request_udp(host):
@@ -123,9 +121,11 @@ def wait_for_listener(process, port):
 
 binary = sys.argv[1]
 artifacts = pathlib.Path(sys.argv[2])
-uuid = "11111111-1111-4111-8111-111111111111"
+uuid = sys.argv[3]
+vless_outbound = json.loads(sys.argv[4])
 listeners = []
 results = []
+blocked_hosts = ["private.warp.test", "127.0.0.1", "blocked.test"]
 try:
     for address, label in [("203.0.114.10", "ipv4"), ("203.0.114.11", "matched-ip"), ("2001:db9::10", "ipv6"), ("127.0.0.1", "private")]:
         for udp in [False, True]:
@@ -136,13 +136,22 @@ try:
         server = {
             **documents["routing"], **documents["outbounds"],
             "log": {"loglevel": "info", "access": str(access_path)},
-            "dns": {"hosts": {"dual.test": ["203.0.114.10", "2001:db9::10"], "v4.test": "203.0.114.10", "v6.test": "2001:db9::10", "sub.warp.test": "2001:db9::10", "private.test": "127.0.0.1"}},
+            "dns": {"hosts": {
+                "dual.test": ["203.0.114.10", "2001:db9::10"],
+                "force4.test": ["2001:db9::10", "203.0.114.10"],
+                "force6.test": ["203.0.114.10", "2001:db9::10"],
+                "v4.test": "203.0.114.10",
+                "v6.test": "2001:db9::10",
+                "sub.warp.test": "2001:db9::10",
+                "private.warp.test": "127.0.0.1",
+                "blocked.test": "203.0.114.10",
+            }},
             "inbounds": [{"listen": "127.0.0.1", "port": 19081, "protocol": "vless", "tag": "test-vless", "settings": {"clients": [{"id": uuid}], "decryption": "none"}}],
         }
         client = {
             "log": {"loglevel": "warning"},
             "inbounds": [{"listen": "127.0.0.1", "port": 19080, "protocol": "socks", "settings": {"udp": True}}],
-            "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": "127.0.0.1", "port": 19081, "users": [{"id": uuid, "encryption": "none"}]}]}}],
+            "outbounds": [vless_outbound],
         }
         processes = []
         logs = []
@@ -150,23 +159,29 @@ try:
             for name, config, port in [("server", server, 19081), ("client", client, 19080)]:
                 path = artifacts / (preference + "-" + name + ".json")
                 path.write_text(json.dumps(config, indent=2))
-                subprocess.run([binary, "run", "-test", "-c", str(path)], check=True, capture_output=True)
+                subprocess.run([binary, "run", "-test", "-c", str(path)], check=True)
                 log = (artifacts / (preference + "-" + name + ".log")).open("w")
                 logs.append(log)
                 process = subprocess.Popen([binary, "run", "-c", str(path)], stdout=log, stderr=log)
                 processes.append(process)
                 wait_for_listener(process, port)
             for protocol, request in [("tcp", request_tcp), ("udp", request_udp)]:
-                for host, expected in [("dual.test", preference), ("v4.test", "ipv4"), ("v6.test", "ipv6"), ("203.0.114.10", "ipv4"), ("2001:db9::10", "ipv6"), ("sub.warp.test", "ipv6"), ("203.0.114.11", "matched-ip")]:
+                for host, expected in [
+                    ("dual.test", preference), ("force4.test", "ipv4"), ("force6.test", "ipv6"),
+                    ("v4.test", "ipv4"), ("v6.test", "ipv6"),
+                    ("203.0.114.10", "ipv4"), ("2001:db9::10", "ipv6"),
+                    ("sub.warp.test", "ipv6"), ("203.0.114.11", "matched-ip"),
+                ]:
                     response = request(host)
                     assert response == expected, (preference, protocol, host, response, expected)
                     results.append({"preference": preference, "protocol": protocol, "host": host, "response": response})
-                try:
-                    response = request("private.test")
-                except (OSError, ConnectionError, IndexError, AssertionError):
-                    results.append({"preference": preference, "protocol": protocol, "host": "private.test", "blocked": True})
-                else:
-                    raise AssertionError(("Private destination not blocked", protocol, response))
+                for host in blocked_hosts:
+                    try:
+                        response = request(host)
+                    except (ConnectionError, TimeoutError):
+                        results.append({"preference": preference, "protocol": protocol, "host": host, "blocked": True})
+                    else:
+                        raise AssertionError(("Destination not blocked", protocol, host, response))
         finally:
             for process in processes:
                 process.terminate()
@@ -177,8 +192,16 @@ try:
         access = access_path.read_text()
         for protocol in ["tcp", "udp"]:
             tag = "warp-auto-" + ("udp-" if protocol == "udp" else "") + preference + "-first"
-            for host in ["sub.warp.test", "203.0.114.11"]:
-                assert any(protocol + ":" + host + ":19082" in line and "-> " + tag + "]" in line for line in access.splitlines()), (protocol, host, "WARP rule not matched")
+            expected_routes = {
+                "sub.warp.test": tag, "203.0.114.11": tag,
+                "force4.test": "native-ipv4-out", "force6.test": "warp-ipv6-out",
+                **dict.fromkeys(blocked_hosts, "blackhole-out"),
+            }
+            for host, expected_tag in expected_routes.items():
+                assert any(
+                    protocol + ":" + host + ":19082" in line and "-> " + expected_tag + "]" in line
+                    for line in access.splitlines()
+                ), (protocol, host, expected_tag, "route not matched")
 finally:
     for listener in listeners:
         listener.close()

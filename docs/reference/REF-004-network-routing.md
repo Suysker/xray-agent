@@ -1,12 +1,16 @@
 # 网络与路由
 
-> 本页说明当前实现。单栈通过 WARP 补全双栈时的对称规则及验收边界，见[架构方案第 1.2–1.3 节](network-egress-design.md#12-单栈补全的对称出口规则)。
+> ID: REF-004 · Status: Current
+> Created: 2026-05-01 · Updated: 2026-12-13
+> Purpose: 说明出口策略、地址族选择及不同核心的路由行为。
+
+> 本页说明当前实现。单栈通过 WARP 补全双栈时的对称规则及验收边界，见[架构方案第 1.2–1.3 节](../network-egress-design.md#12-单栈补全的对称出口规则)。
 
 核心目标是：一键开启/关闭中国大陆网站或目标 IP 的 WARP 分流，通过外部 WARP 补全单栈，以及让用户选择默认出口并维护自己的 WARP 名单。中国大陆分流不是强制默认项；这些目标的完整实现状态以架构方案为准。
 
 xray-agent 将“出口提供者”和“地址族”分开建模。WARP 的安装、更新、注册、Endpoint 和基础 WireGuard 模式继续由当前外部脚本提供；xray-agent 自己维护调用适配、实时网络识别、项目自有策略路由、出口目录和 Xray 分流。
 
-实施前问题和十五种系统组合见 [IPv4/IPv6 与 WARP 出站现状基线](network-egress-current-state.md)，架构依据见 [IPv4/IPv6 与 WARP 四出口架构方案](network-egress-design.md)。
+实施前问题和十五种系统组合见 [IPv4/IPv6 与 WARP 出站现状基线](../network-egress-current-state.md)，架构依据见 [IPv4/IPv6 与 WARP 四出口架构方案](../network-egress-design.md)。
 
 ## 出口目录
 
@@ -85,28 +89,23 @@ WARP 不可用时拒绝启用，不静默改走原生。若已有中国大陆 IP
 /etc/xray-agent/xray/conf/11_dns.json
 ```
 
-脚本启动时会检测策略和派生配置是否漂移。策略有效且出口仍可用时会重新生成派生配置；校验失败则保留旧配置。
+打开菜单只读取策略。应用策略、重装、升级核心或恢复备份时重新生成派生配置。出口不可用或校验失败时不切换。
 
 ## TCP 优先与回退
 
-自动出口要求 Xray-core `v25.6.8+`。实现链路为：
+自动出口使用[统一核心基线](REF-005-security-and-compatibility.md)，实现链路为：
 
 ```text
 routing.domainStrategy=IPOnDemand
 -> 私网和保留地址进入 blackhole-out
--> Freedom.settings.domainStrategy=AsIs
--> Xray-core v26.5.3+ 添加首条无条件 finalRules allow
+-> Freedom 保留域名交给底层拨号器
 -> sockopt.domainStrategy=UseIP
 -> sockopt.happyEyeballs
 ```
 
 用户可以分别选择 IPv4 优先或 IPv6 优先。首选地址族立即拨号，另一地址族在 250ms 后加入竞速。
 
-真实 VLESS 入站测试已经覆盖 Xray-core `v25.6.8`、`v26.5.9` 和 `v26.7.28`：
-
-- IPv4 优先和 IPv6 回退。
-- IPv6 优先和 IPv4 回退。
-- 新版 Freedom `finalRules` 放行后，路由层仍阻断私网目标。
+固定地址族和自动 UDP 的解析策略也写入 `streamSettings.sockopt.domainStrategy`。保留核心默认保护，路由层使用 `blackhole-out` 阻断私网和保留地址。
 
 Happy Eyeballs 只解决同一个自动出口内、TCP 双栈域名的地址竞速，不是任意两个 outbound 之间的健康检查。
 
@@ -137,11 +136,7 @@ WARP 全局模式下，如果策略明确选择原生出口，xray-agent 会为�
 
 ## 安装范围
 
-本出口架构只保证全新安装。新安装直接创建 `egress-policy.json` 和对应派生配置，不读取、不识别也不迁移历史 `IPv4-out`、`IPv6-out` 或旧 WARP 路由配置。
-
-旧安装升级到该架构不在本次实现范围内；需要使用新架构时应先独立备份，再按全新安装流程部署和重新配置出口策略。
-
-当前 schema 为 2，共享 `defaultPreference` / `preference` 替代旧的 `defaultTcpPreference` / `tcpPreference`；schema 1 不会被自动转换。不要只替换脚本后继续使用旧策略或手工维护派生 JSON。
+首次安装按网络能力创建策略。升级和重装只接受当前 schema 2，缺失的 `defaultPreference` / `preference` 默认为 IPv4 优先。已有派生配置但策略缺失、损坏或版本不符时停止；请恢复有效策略，无法恢复时备份后重装。脚本不从旧出站反推规则。
 
 ## 验证
 

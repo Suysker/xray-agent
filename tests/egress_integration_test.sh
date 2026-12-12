@@ -25,6 +25,7 @@ source "${repo_root}/lib/network.sh"
 source "${repo_root}/lib/network_policy.sh"
 source "${repo_root}/lib/egress.sh"
 source "${repo_root}/lib/routing.sh"
+source "${repo_root}/tests/egress_vless_client.sh"
 ctlPath="${xray_binary}"
 configPath="${artifact_dir}/"
 
@@ -57,9 +58,16 @@ xray_agent_detect_network_capabilities() {
 for preference in ipv4 ipv6; do
     policy="$(jq -nc --arg preference "${preference}" '{
       schemaVersion:2,defaultTcpEgress:"system-auto-out",defaultUdpEgress:"system-auto-out",defaultPreference:$preference,
-      rules:[{id:"warp-domains",match:{domain:["domain:warp.test"],ip:["203.0.114.11/32"]},tcpEgress:"warp-auto-out",udpEgress:"warp-auto-out",preference:$preference}]
+      rules:[
+        {id:"blocked",match:{domain:["full:blocked.test"]},tcpEgress:"blackhole-out",udpEgress:"blackhole-out",preference:$preference},
+        {id:"native-v4",match:{domain:["full:force4.test"]},tcpEgress:"native-ipv4-out",udpEgress:"native-ipv4-out",preference:$preference},
+        {id:"warp-v6",match:{domain:["full:force6.test"]},tcpEgress:"warp-ipv6-out",udpEgress:"warp-ipv6-out",preference:$preference},
+        {id:"warp-domains",match:{domain:["domain:warp.test"],ip:["203.0.114.11/32"]},tcpEgress:"warp-auto-out",udpEgress:"warp-auto-out",preference:$preference}
+      ]
     }')"
     xray_agent_routing_documents_json "${policy}" >"${artifact_dir}/${preference}-documents.json"
 done
-python3 "${repo_root}/tests/egress_integration_probe.py" "${xray_binary}" "${artifact_dir}"
+uuid=11111111-1111-4111-8111-111111111111
+client_outbound="$(egress_test_vless_outbound 19081 "${uuid}")"
+python3 "${repo_root}/tests/egress_integration_probe.py" "${xray_binary}" "${artifact_dir}" "${uuid}" "${client_outbound}"
 printf 'Artifacts: %s\n' "${artifact_dir}"

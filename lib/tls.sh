@@ -17,22 +17,12 @@ xray_agent_cert_normalize_domain() {
     printf '%s\n' "${raw_domain}"
 }
 
-xray_agent_cert_base_domain() {
-    local input_domain
-    input_domain="$(xray_agent_cert_normalize_domain "$1")"
-    local base_domain
-    base_domain="$(echo "${input_domain}" | awk -F "." '{print $(NF-1)"."$NF}')"
-    if [[ "${base_domain}" == "eu.org" ]]; then
-        base_domain="$(echo "${input_domain}" | awk -F "." '{print $(NF-2)"."$(NF-1)"."$NF}')"
-    fi
-    printf '%s\n' "${base_domain}"
+xray_agent_cert_domain_valid() {
+    [[ "${#1}" -le 253 && "$1" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
 }
 
-xray_agent_cert_acme_dir() {
-    local cert_domain="$1"
-    if [[ -d "$HOME/.acme.sh/${cert_domain}_ecc" ]]; then
-        printf '%s\n' "$HOME/.acme.sh/${cert_domain}_ecc"
-    fi
+xray_agent_acme_record() {
+    printf '%s/.acme.sh/%s_ecc/%s.conf\n' "$HOME" "$1" "$1"
 }
 
 xray_agent_cert_days_left() {
@@ -60,9 +50,9 @@ xray_agent_cert_key_match_status() {
         printf '未检测(openssl缺失)\n'
         return 0
     }
-    cert_pub="$(openssl x509 -in "${cert_file}" -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform PEM 2>/dev/null | sha256sum 2>/dev/null | awk '{print $1}')"
-    key_pub="$(openssl pkey -in "${key_file}" -pubout -outform PEM 2>/dev/null | sha256sum 2>/dev/null | awk '{print $1}')"
-    if [[ -n "${cert_pub}" && "${cert_pub}" == "${key_pub}" ]]; then
+    if cert_pub="$(openssl x509 -in "${cert_file}" -pubkey -noout 2>/dev/null)" &&
+        key_pub="$(openssl pkey -in "${key_file}" -passin pass: -pubout 2>/dev/null)" &&
+        [[ -n "${cert_pub}" && "${cert_pub}" == "${key_pub}" ]]; then
         printf '匹配\n'
     else
         printf '不匹配\n'
@@ -82,21 +72,26 @@ xray_agent_cert_inventory_domains() {
 }
 
 xray_agent_cert_inventory() {
-    local cert_domain cert_file key_file acme_dir days_left match_status acme_status has_cert=false
+    local cert_domain cert_file key_file days_left match_status acme_status has_cert=false
     echoContent skyBlue "-------------------------证书库存-----------------------------"
     while IFS= read -r cert_domain; do
         [[ -n "${cert_domain}" ]] || continue
         has_cert=true
         cert_file="${XRAY_AGENT_TLS_DIR}/${cert_domain}.crt"
         key_file="${XRAY_AGENT_TLS_DIR}/${cert_domain}.key"
-        acme_dir="$(xray_agent_cert_acme_dir "${cert_domain}")"
         if days_left="$(xray_agent_cert_days_left "${cert_file}" 2>/dev/null)"; then
             :
         else
             days_left="未知"
         fi
         match_status="$(xray_agent_cert_key_match_status "${cert_file}" "${key_file}")"
-        acme_status="$([[ -n "${acme_dir}" ]] && printf '存在' || printf '缺失')"
+        if xray_agent_acme_method "$cert_domain" >/dev/null; then
+            acme_status=已托管
+        elif [[ -e "$(xray_agent_acme_record "$cert_domain")" ]]; then
+            acme_status=未托管
+        else
+            acme_status=缺失
+        fi
         echoContent yellow "${cert_domain}: 到期剩余=${days_left}天 文件=$([[ -f "${cert_file}" && -f "${key_file}" ]] && printf '完整' || printf '缺失') 私钥=${match_status} acme记录=${acme_status}"
     done < <(xray_agent_cert_inventory_domains)
     if [[ "${has_cert}" != "true" ]]; then
@@ -126,7 +121,9 @@ xray_agent_cert_primary_status() {
     fi
     if days_left="$(xray_agent_cert_days_left "${cert_file}" 2>/dev/null)"; then
         match_status="$(xray_agent_cert_key_match_status "${cert_file}" "${XRAY_AGENT_TLS_DIR}/${cert_domain}.key")"
-        if [[ "${days_left}" =~ ^-?[0-9]+$ && "${days_left}" -le 14 ]]; then
+        if [[ "${match_status}" != 匹配 ]] || ! openssl x509 -in "${cert_file}" -noout -checkend 0 >/dev/null 2>&1; then
+            printf '%s 不可用(剩余%s天) 私钥%s\n' "${cert_domain}" "${days_left}" "${match_status}"
+        elif (( days_left <= 14 )); then
             printf '%s 临期(%s天) 私钥%s\n' "${cert_domain}" "${days_left}" "${match_status}"
         else
             printf '%s 正常(%s天) 私钥%s\n' "${cert_domain}" "${days_left}" "${match_status}"
@@ -140,13 +137,7 @@ xray_agent_cert_resolved_records() {
     local record_type="$1"
     local cert_domain="$2"
     command -v dig >/dev/null 2>&1 || return 0
-    dig +short "${record_type}" "${cert_domain}" 2>/dev/null | sed '/^$/d' | sort -u
-}
-
-xray_agent_cert_csv_contains() {
-    local csv="$1"
-    local value="$2"
-    xray_agent_csv_to_lines "${csv}" | grep -Fxq "${value}"
+    dig +short "${record_type}" "${cert_domain}" 2>/dev/null | awk '/^[0-9a-fA-F:.]+$/ && !/\.$/' | sort -u
 }
 
 xray_agent_cert_records_match_public() {
@@ -155,16 +146,9 @@ xray_agent_cert_records_match_public() {
     local record
     while IFS= read -r record; do
         [[ -n "${record}" ]] || continue
-        if xray_agent_cert_csv_contains "${csv}" "${record}"; then
-            return 0
-        fi
+        [[ ",${csv}," == *",${record},"* ]] || return 1
     done <<<"${records}"
-    return 1
-}
-
-xray_agent_cert_port_owner() {
-    local port="$1"
-    xray_agent_port_owner TCP "${port}"
+    return 0
 }
 
 xray_agent_validate_reuse_domain() {
@@ -177,11 +161,9 @@ xray_agent_validate_reuse_domain() {
     XRAY_AGENT_REUSE_DOMAIN_NORMALIZED="${normalized_domain}"
     echoContent skyBlue "-------------------------旧域名检测-----------------------------"
     echoContent yellow "识别域名: ${raw_domain} -> ${normalized_domain:-空}"
-    if declare -F xray_agent_cert_inventory >/dev/null 2>&1; then
-        xray_agent_cert_inventory
-    fi
+    xray_agent_cert_inventory
 
-    if ! xray_agent_validate_domain "${normalized_domain}"; then
+    if ! xray_agent_cert_domain_valid "${normalized_domain}"; then
         xray_agent_reuse_result block "域名语法不合法"
         return 1
     fi
@@ -189,8 +171,8 @@ xray_agent_validate_reuse_domain() {
     xray_agent_detect_network_capabilities --refresh >/dev/null 2>&1 || true
     a_records="$(xray_agent_cert_resolved_records A "${normalized_domain}")"
     aaaa_records="$(xray_agent_cert_resolved_records AAAA "${normalized_domain}")"
-    port80_owner="$(xray_agent_cert_port_owner 80)"
-    port443_owner="$(xray_agent_cert_port_owner 443)"
+    port80_owner="$(xray_agent_port_owner TCP 80)"
+    port443_owner="$(xray_agent_port_owner TCP 443)"
 
     echoContent yellow "DNS A: ${a_records:-未解析到}"
     echoContent yellow "DNS AAAA: ${aaaa_records:-未解析到}"
@@ -201,14 +183,14 @@ xray_agent_validate_reuse_domain() {
         reason="未检测到 A/AAAA 解析，证书申请可能失败"
     fi
     case "${port80_owner}" in
-        空闲 | nginx/* | 未检测*) ;;
+        空闲) ;;
         *)
             status="warn"
             reason="TCP/80 当前由 ${port80_owner} 占用，HTTP-01 可能不可用"
             ;;
     esac
     case "${port443_owner}" in
-        空闲 | nginx/* | xray/* | Xray/* | 未检测*) ;;
+        空闲 | xray/* | Xray/*) ;;
         *)
             status="warn"
             reason="TCP/443 当前由 ${port443_owner} 占用，安装会受现有前置影响"
@@ -222,26 +204,21 @@ xray_agent_validate_reuse_domain() {
 xray_agent_cert_preflight() {
     local input_domain="$1"
     local want_wildcard="${2:-false}"
-    local normalized_domain base_domain a_records aaaa_records port80_owner port443_owner
+    local normalized_domain a_records aaaa_records port80_owner port443_owner
     normalized_domain="$(xray_agent_cert_normalize_domain "${input_domain}")"
-    if ! xray_agent_validate_domain "${normalized_domain}"; then
+    if ! xray_agent_cert_domain_valid "${normalized_domain}"; then
         echoContent red " ---> 域名不合法: ${input_domain}"
         return 1
     fi
 
     domain="${normalized_domain}"
-    if [[ "${want_wildcard}" == "true" ]]; then
-        base_domain="$(xray_agent_cert_base_domain "${normalized_domain}")"
-        TLSDomain="${base_domain}"
-    else
-        TLSDomain="${normalized_domain}"
-    fi
+    TLSDomain="${normalized_domain}"
 
     xray_agent_detect_network_capabilities --refresh
     a_records="$(xray_agent_cert_resolved_records A "${normalized_domain}")"
     aaaa_records="$(xray_agent_cert_resolved_records AAAA "${normalized_domain}")"
-    port80_owner="$(xray_agent_cert_port_owner 80)"
-    port443_owner="$(xray_agent_cert_port_owner 443)"
+    port80_owner="$(xray_agent_port_owner TCP 80)"
+    port443_owner="$(xray_agent_port_owner TCP 443)"
 
     echoContent skyBlue "-------------------------申请前预检-----------------------------"
     echoContent yellow "申请域名: ${domain}  证书域名: ${TLSDomain}"
@@ -251,11 +228,6 @@ xray_agent_cert_preflight() {
     echoContent yellow "DNS A: ${a_records:-未解析到}"
     echoContent yellow "DNS AAAA: ${aaaa_records:-未解析到}"
     echoContent yellow "端口: TCP/80=${port80_owner} TCP/443=${port443_owner}"
-    if xray_agent_xray_supports_tls_ech; then
-        echoContent green "TLS ECH: 当前 Xray-core 支持，证书安装后可生成 echServerKeys 和分享 ech。"
-    else
-        echoContent yellow "TLS ECH: 当前 Xray-core 不支持，升级正式版后才会启用。"
-    fi
     if [[ "${warpDefaultIPv4}" == "true" || "${warpDefaultIPv6}" == "true" ]]; then
         echoContent yellow "提示: 系统默认路由存在 WARP 接管，公网探测结果可能是 WARP 出口。"
     fi
@@ -278,10 +250,11 @@ xray_agent_cert_recommend_method() {
         certRecommendMethod="dns"
         certRecommendReason="当前没有可用默认路由，HTTP-01 不可靠"
     elif [[ -n "${a_records}${aaaa_records}" ]] &&
-        { xray_agent_cert_records_match_public "${a_records}" "${publicIPv4CSV}" || xray_agent_cert_records_match_public "${aaaa_records}" "${publicIPv6CSV}"; }; then
-        if [[ "${port80_owner}" == "空闲" || "${port80_owner}" == nginx/* ]]; then
+        xray_agent_cert_records_match_public "${a_records}" "${publicIPv4CSV}" &&
+        xray_agent_cert_records_match_public "${aaaa_records}" "${publicIPv6CSV}"; then
+        if [[ "${port80_owner}" == "空闲" ]]; then
             certRecommendMethod="http"
-            certRecommendReason="解析匹配当前公网，80 端口可由脚本临时接管"
+            certRecommendReason="解析匹配当前公网，TCP/80 空闲"
         else
             certRecommendMethod="dns"
             certRecommendReason="80 端口被 ${port80_owner} 占用，DNS-01 更稳"
@@ -335,25 +308,27 @@ xray_agent_cert_select_apply_method() {
     echoContent yellow "1.HTTP-01 standalone"
     echoContent yellow "2.DNS-01 API"
     echoContent yellow "3.DNS-01 手动TXT"
-    read -r -p "请选择申请方式:" selected_method
+    read -r -p "请选择申请方式:" selected_method || return 1
     case "${selected_method}" in
         1) installSSLType=3 ;;
         3) installSSLType=2 ;;
-        *) installSSLType=1 ;;
+        2) installSSLType=1 ;;
+        *) return 1 ;;
     esac
 }
 
 xray_agent_cert_apply() {
+    local domain TLSDomain installSSLType=
     local input_domain="$1"
     local want_wildcard="${2:-false}"
     xray_agent_cert_preflight "${input_domain}" "${want_wildcard}" || return 1
-    xray_agent_cert_select_apply_method
+    xray_agent_cert_select_apply_method || return 1
     echoContent yellow "即将申请/安装证书: ${TLSDomain}，方式: $([[ "${installSSLType}" == "3" ]] && printf 'HTTP-01' || printf 'DNS-01')"
     if ! xray_agent_prompt_yes_no "确认继续？" "y"; then
         echoContent yellow " ---> 已取消"
         return 0
     fi
-    installTLS 1 0
+    installTLS 1 apply || return 1
     installCronTLS 1
 }
 
@@ -365,7 +340,7 @@ switchSSLType() {
         echoContent yellow "2.zerossl"
         echoContent yellow "3.HiCA"
         echoContent red "=============================================================="
-        read -r -p "请选择[回车]使用默认:" selectSSLType
+        read -r -p "请选择[回车]使用默认:" selectSSLType || return 1
         case ${selectSSLType} in
             2)
                 sslType="zerossl"
@@ -380,109 +355,73 @@ switchSSLType() {
     fi
 }
 
-customSSLEmail() {
-    if echo "$1" | grep -q "validate email"; then
-        if xray_agent_prompt_yes_no "是否重新输入邮箱地址？" "y"; then
-            sed '/ACCOUNT_EMAIL/d' /root/.acme.sh/account.conf >/root/.acme.sh/account.conf_tmp && mv /root/.acme.sh/account.conf_tmp /root/.acme.sh/account.conf
-        else
-            exit 0
-        fi
+acmeInstallSSL() (
+    local dnsType selectDNS sslEmail token result kid hmac log offset value answers
+    local -a names=(-d "${TLSDomain}") options=(-k ec-256 --server "${sslType}" --force)
+    local -a manual=(--yes-I-know-dns-manual-mode-enough-go-ahead-please)
+    if [[ "${sslType}" != letsencrypt ]] && ! grep -q '^ACCOUNT_EMAIL=' "${HOME}/.acme.sh/account.conf" 2>/dev/null; then
+        read -r -p "请输入邮箱地址:" sslEmail || return 1
+        [[ "${sslEmail}" == ?*@?* ]] || return 1
+        options+=(--accountemail "${sslEmail}")
     fi
-    if [[ -d "/root/.acme.sh" && -f "/root/.acme.sh/account.conf" ]]; then
-        if ! grep -q "ACCOUNT_EMAIL" <"/root/.acme.sh/account.conf" && ! echo "${sslType}" | grep -q "letsencrypt"; then
-            read -r -p "请输入邮箱地址:" sslEmail
-            if echo "${sslEmail}" | grep -q "@"; then
-                echo "ACCOUNT_EMAIL='${sslEmail}'" >>/root/.acme.sh/account.conf
-            else
-                customSSLEmail
+    if [[ "${want_wildcard}" == true ]]; then
+        [[ "${installSSLType}" != 3 ]] || { echoContent red " ---> 通配证书必须使用 DNS-01"; return 1; }
+        names+=(-d "*.${TLSDomain}")
+    fi
+    case "${installSSLType}" in
+        1)
+            echoContent yellow "1.Cloudflare [默认]  2.DNSPod  3.Aliyun  4.其他"
+            read -r -p "请选择DNS服务商 [默认: 1]：" selectDNS || return 1
+            case "${selectDNS:-1}" in
+                1)
+                    read -rs -p "请输入Cloudflare API Token:" CF_Token || return 1
+                    export CF_Token
+                    dnsType=dns_cf ;;
+                2)
+                    read -rs -p "请输入DNSPod API Key:" DP_Key || return 1
+                    read -r -p "请输入DNSPod API ID:" DP_Id || return 1
+                    export DP_Key DP_Id
+                    dnsType=dns_dp ;;
+                3)
+                    read -rs -p "请输入Aliyun API Key:" Ali_Key || return 1
+                    read -rs -p "请输入Aliyun Secret:" Ali_Secret || return 1
+                    export Ali_Key Ali_Secret
+                    dnsType=dns_ali ;;
+                4)
+                    read -r -p "请输入DNS服务商:" dnsType || return 1
+                    [[ "${dnsType}" =~ ^dns_[A-Za-z0-9_]+$ ]] || return 1 ;;
+                *) return 1 ;;
+            esac
+            if [[ "${sslType}" == zerossl ]]; then
+                read -rs -p "请输入ZeroSSL后台控制面板拿到的API Key:" token || return 1
+                result="$(curl -fsS -X POST "https://api.zerossl.com/acme/eab-credentials?access_key=${token}")" || return 1
+                kid="$(jq -er .eab_kid <<<"${result}")" || return 1
+                hmac="$(jq -er .eab_hmac_key <<<"${result}")" || return 1
+                xray_agent_acme_run --register-account --server zerossl --eab-kid "${kid}" --eab-hmac-key "${hmac}" || return 1
             fi
-        fi
-    fi
-}
-
-acmeInstallSSL() {
-    mkdir -p "${XRAY_AGENT_TLS_DIR}"
-    xray_agent_detect_network_capabilities
-    if [[ "${routeIPv6}" == "true" ]]; then
-        installSSLIPv6="--listen-v6"
-    else
-        installSSLIPv6=""
-    fi
-
-    xray_agent_blank
-    echoContent red "=============================================================="
-    if [[ -z "${installSSLType:-}" ]]; then
-        echoContent yellow "1. 密钥（通配证书）"
-        echoContent yellow "2. DNS（通配证书）"
-        echoContent yellow "3. 普通证书【默认】"
-        read -r -p "申请SSL证书的方式 [默认: 3]：" installSSLType
-        installSSLType=${installSSLType:-3}
-    else
-        echoContent yellow "申请方式: ${installSSLType}"
-    fi
-
-    if [[ "${installSSLType}" == "1" ]]; then
-        xray_agent_blank
-        echoContent red "=============================================================="
-        echoContent yellow "1. Cloudflare [默认]"
-        echoContent yellow "2. DNSPod"
-        echoContent yellow "3. Aliyun"
-        echoContent yellow "4. 其他"
-        echoContent red "=============================================================="
-        read -r -p "请选择DNS服务商 [默认: 1]：" selectDNS
-        selectDNS=${selectDNS:-1}
-        if [[ "${selectDNS}" == "1" ]]; then
-            read -r -p "请输入Cloudflare API Token:" CF_Token
-            dnsEnvVars="CF_Token='${CF_Token}'"
-            dnsType="dns_cf"
-        elif [[ "${selectDNS}" == "2" ]]; then
-            read -r -p "请输入DNSPod API Key:" DP_Key
-            read -r -p "请输入DNSPod API ID:" DP_Id
-            dnsEnvVars="DP_Key='${DP_Key}' DP_Id='${DP_Id}'"
-            dnsType="dns_dp"
-        elif [[ "${selectDNS}" == "3" ]]; then
-            read -r -p "请输入Aliyun API Key:" Ali_Key
-            read -r -p "请输入Aliyun Secret:" Ali_Secret
-            dnsEnvVars="Ali_Key='${Ali_Key}' Ali_Secret='${Ali_Secret}'"
-            dnsType="dns_ali"
-        else
-            read -r -p "请输入DNS服务商:" dnsType
-        fi
-
-        if [[ "${sslType}" == "zerossl" ]]; then
-            read -r -p "请输入ZeroSSL后台控制面板拿到的API Key:" ZeroSSL_API
-            ZeroSSL_Result=$(curl -s -X POST "https://api.zerossl.com/acme/eab-credentials?access_key=${ZeroSSL_API}")
-            eab_kid=$(echo "$ZeroSSL_Result" | jq -r .eab_kid)
-            eab_hmac_key=$(echo "$ZeroSSL_Result" | jq -r .eab_hmac_key)
-            sudo "$HOME/.acme.sh/acme.sh" --register-account --server zerossl --eab-kid "${eab_kid}" --eab-hmac-key "${eab_hmac_key}"
-        fi
-        eval "${dnsEnvVars}" sudo -E "$HOME/.acme.sh/acme.sh" --issue -d "${TLSDomain}" -d "*.${TLSDomain}" --dns "${dnsType}" -k ec-256 --server "${sslType}" ${installSSLIPv6} --force 2>&1 | tee -a /etc/xray-agent/tls/acme.log >/dev/null
-    elif [[ "${installSSLType}" == "2" ]]; then
-        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${TLSDomain}" -d "*.${TLSDomain}" --dns --yes-I-know-dns-manual-mode-enough-go-ahead-please -k ec-256 --server "${sslType}" ${installSSLIPv6} --force 2>&1 | tee -a /etc/xray-agent/tls/acme.log >/dev/null
-        txtValue=$(tail -n 10 /etc/xray-agent/tls/acme.log | grep "TXT value" | awk -F "'" '{print $2}')
-        if [[ -n "${txtValue}" ]]; then
-            echoContent green " --->  name：_acme-challenge"
-            echoContent green " --->  value：${txtValue}"
-            echoContent yellow " --->  检测命令: dig @1.1.1.1 +short TXT _acme-challenge.${TLSDomain}"
-            echoContent yellow " --->  TXT 生效可能需要几分钟，未生效时不要反复申请。"
-            if xray_agent_prompt_yes_no "是否添加完成？" "y"; then
-                txtAnswer=$(dig @1.1.1.1 +nocmd "_acme-challenge.${TLSDomain}" txt +noall +answer | awk -F "[\"]" '{print $2}')
-                if [[ "${txtAnswer}" == "${txtValue}" ]]; then
-                    sudo "$HOME/.acme.sh/acme.sh" --renew -d "${TLSDomain}" -d "*.${TLSDomain}" --yes-I-know-dns-manual-mode-enough-go-ahead-please --ecc --server "${sslType}" ${installSSLIPv6} --force 2>&1 | tee -a /etc/xray-agent/tls/acme.log >/dev/null
-                else
-                    exit 1
-                fi
-            else
-                exit 0
+            xray_agent_acme_run --issue "${names[@]}" --dns "${dnsType}" "${options[@]}" ;;
+        2)
+            log="${XRAY_AGENT_TLS_DIR}/acme.log"
+            touch "${log}" || return 1
+            offset="$(stat -c %s "${log}")" || return 1
+            if xray_agent_acme_run --issue "${names[@]}" --dns "${manual[@]}" "${options[@]}"; then
+                return 0
             fi
-        fi
-    else
-        allowPort 80
-        allowPort 443
-        TLSDomain=${domain}
-        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${TLSDomain}" --standalone -k ec-256 --server "${sslType}" ${installSSLIPv6} --force 2>&1 | tee -a /etc/xray-agent/tls/acme.log >/dev/null
-    fi
-}
+            value="$(tail -c "+$((offset + 1))" "${log}" | awk -F "'" '/TXT value/ {print $2}')"
+            [[ -n "${value}" ]] || return 1
+            echoContent green "_acme-challenge.${TLSDomain} 需要添加以下 TXT 记录："
+            printf '%s\n' "${value}"
+            xray_agent_prompt_yes_no "是否添加完成？" y || return 1
+            answers="$(dig +short TXT "_acme-challenge.${TLSDomain}")" || return 1
+            while IFS= read -r token; do
+                grep -Fxq "\"${token}\"" <<<"${answers}" || return 1
+            done <<<"${value}"
+            xray_agent_acme_run --renew -d "${TLSDomain}" "${manual[@]}" --ecc --server "${sslType}" --force ;;
+        3)
+            xray_agent_acme_http --issue "${names[@]}" --standalone "${options[@]}" ;;
+        *) return 1 ;;
+    esac
+)
 
 initTLSNginxConfig() {
     xray_agent_blank
@@ -506,11 +445,11 @@ initTLSNginxConfig() {
 
     while [[ -z "${domain}" ]]; do
         echoContent yellow "请输入要配置的域名 例: www.xray-agent.com --->"
-        read -r -p "域名:" input_domain
+        read -r -p "域名:" input_domain || return 1
         normalized_domain="$(xray_agent_cert_normalize_domain "${input_domain}")"
         if [[ -z "${normalized_domain}" ]]; then
             echoContent red "域名不可为空"
-        elif ! xray_agent_validate_domain "${normalized_domain}"; then
+        elif ! xray_agent_cert_domain_valid "${normalized_domain}"; then
             echoContent red " ---> 域名不合法，请重新输入"
         else
             domain="${normalized_domain}"
@@ -531,10 +470,6 @@ xray_agent_validate_reuse_path() {
     fi
     if [[ "${candidate}" =~ [[:space:]] ]]; then
         xray_agent_reuse_result block "path 包含空白字符"
-        return 1
-    fi
-    if [[ "${candidate}" == *ws || "${candidate}" == *vws ]]; then
-        xray_agent_reuse_result block "path 末尾不能是 ws/vws，避免与 WS 派生路径冲突"
         return 1
     fi
     if ! xray_agent_validate_path_segment "${candidate}"; then
@@ -586,134 +521,404 @@ randomPathFunction() {
     echoContent yellow " ---> path路径: ${path}"
 }
 
-installTLS() {
-    xray_agent_blank
-    echoContent skyBlue "进度  $1/${totalProgress} : 申请TLS证书"
-    xray_agent_blank
-    if [[ -f "/etc/xray-agent/tls/${domain}.crt" && -f "/etc/xray-agent/tls/${domain}.key" && -s "/etc/xray-agent/tls/${domain}.crt" ]] || [[ -d "$HOME/.acme.sh/${domain}_ecc" && -f "$HOME/.acme.sh/${domain}_ecc/${domain}.key" && -f "$HOME/.acme.sh/${domain}_ecc/${domain}.cer" ]]; then
-        TLSDomain="${domain}"
-    else
-        TLSDomain=$(echo "${domain}" | awk -F "." '{print $(NF-1)"."$NF}')
-        if [[ "${TLSDomain}" == "eu.org" ]]; then
-            TLSDomain=$(echo "${domain}" | awk -F "." '{print $(NF-2)"."$(NF-1)"."$NF}')
+xray_agent_cert_pair_valid() {
+    local cert="$1.crt" key="$1.key" host="$2"
+    [[ -s "${cert}" && -s "${key}" && ! -L "${cert}" && ! -L "${key}" ]] || return 1
+    [[ "$(xray_agent_cert_key_match_status "${cert}" "${key}")" == 匹配 ]] || return 1
+    local record
+    record="$(xray_agent_acme_record "${1##*/}")"
+    if [[ "${3:-}" == acme || -e "$record" || -L "$record" ]]; then
+        if [[ "${3:-}" != acme ]]; then
+            xray_agent_acme_method "${1##*/}" >/dev/null || return 1
         fi
+        xray_agent_cert_trusted "${cert}" "${host}"
+        return $?
     fi
-
-    if [[ -f "/etc/xray-agent/tls/${TLSDomain}.crt" && -f "/etc/xray-agent/tls/${TLSDomain}.key" && -s "/etc/xray-agent/tls/${TLSDomain}.crt" ]] || [[ -d "$HOME/.acme.sh/${TLSDomain}_ecc" && -f "$HOME/.acme.sh/${TLSDomain}_ecc/${TLSDomain}.key" && -f "$HOME/.acme.sh/${TLSDomain}_ecc/${TLSDomain}.cer" ]]; then
-        renewalTLS "${TLSDomain}"
-        if [[ ! -f "/etc/xray-agent/tls/${TLSDomain}.crt" || ! -f "/etc/xray-agent/tls/${TLSDomain}.key" || ! -s "/etc/xray-agent/tls/${TLSDomain}.crt" ]]; then
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${TLSDomain}" --fullchainpath "/etc/xray-agent/tls/${TLSDomain}.crt" --keypath "/etc/xray-agent/tls/${TLSDomain}.key" --ecc >/dev/null
-        else
-            if xray_agent_confirm_danger "是否重新安装证书？"; then
-                find /etc/xray-agent/tls/ -type f -name "*${TLSDomain}*" -exec rm -f {} \;
-                installTLS "$1" 0
-            else
-                echoContent yellow " ---> 已取消"
-            fi
-        fi
-    elif [[ -d "$HOME/.acme.sh" ]]; then
-        handleNginx stop
-        switchSSLType
-        customSSLEmail
-        acmeInstallSSL
-        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${TLSDomain}" --fullchainpath "/etc/xray-agent/tls/${TLSDomain}.crt" --keypath "/etc/xray-agent/tls/${TLSDomain}.key" --ecc >/dev/null
-        handleNginx start
-        if [[ ! -f "/etc/xray-agent/tls/${TLSDomain}.crt" || ! -f "/etc/xray-agent/tls/${TLSDomain}.key" ]] || [[ ! -s "/etc/xray-agent/tls/${TLSDomain}.key" || ! -s "/etc/xray-agent/tls/${TLSDomain}.crt" ]]; then
-            if [[ "$2" == "1" ]]; then
-                exit 0
-            fi
-            if grep -q "Could not validate email address as valid" /etc/xray-agent/tls/acme.log; then
-                customSSLEmail "validate email"
-                installTLS "$1" 1
-            else
-                installTLS "$1" 1
-            fi
-        fi
-    else
-        exit 0
-    fi
+    openssl verify -purpose sslserver -verify_hostname "${host}" -trusted "${cert}" -partial_chain "${cert}" >/dev/null 2>&1
 }
 
-renewalTLS() {
-    if [[ "$1" == "all" ]]; then
-        local TLSDomain
-        for certFile in /etc/xray-agent/tls/*.crt; do
-            [[ -f "${certFile}" ]] || continue
-            TLSDomain=$(basename "$certFile" .crt)
-            updateTLSCertificate "${TLSDomain}"
-        done
+xray_agent_cert_trusted() {
+    openssl verify -purpose sslserver -verify_hostname "$2" -untrusted "$1" "$1" >/dev/null 2>&1
+}
+
+xray_agent_cert_in_use() {
+    local file
+    for file in "${configPath}"*.json; do
+        [[ -f "${file}" ]] || continue
+        jq -e --arg path "$1" 'all(.inbounds[]?.streamSettings.tlsSettings.certificates[]?;
+            .certificateFile != ($path+".crt") and .keyFile != ($path+".key"))' "${file}" >/dev/null || return 0
+    done
+    return 1
+}
+
+xray_agent_cert_publish() (
+    local candidate="$1" live="${XRAY_AGENT_TLS_DIR}/${TLSDomain}" host="$2"
+    local stage suffix primary state=inactive switched=false restarting=false failed=false
+    if ! xray_agent_cert_pair_valid "${candidate}" "${host}" acme; then
+        echoContent red " ---> 候选证书无效，请检查有效期、域名、完整证书链和私钥: ${host}" >&2
+        return 1
+    fi
+    if xray_agent_cert_in_use "${live}"; then
+        if [[ "$(xray_agent_tls_domain_from_inbound "$(xray_agent_tls_inbound_file)")" == "${TLSDomain}" ]]; then
+            primary="$(xray_agent_nginx_server_name)" || return 1
+            if [[ -n "${primary}" && "${primary}" != "${host}" ]] && ! xray_agent_cert_trusted "${candidate}.crt" "${primary}"; then
+                echoContent red " ---> 新证书未覆盖正在使用的域名: ${primary}" >&2
+                return 1
+            fi
+        fi
+        state="$(systemctl show -p ActiveState --value xray.service)" || return 1
+        [[ "${state}" =~ ^(active|inactive|failed)$ ]] || return 1
+    fi
+    umask 077
+    stage="$(mktemp -d "${XRAY_AGENT_TLS_DIR}/.rotate.XXXXXX")" || return 1
+    printf '%s\n' "${TLSDomain}" >"${stage}/domain" || return 1
+    trap 'exit 1' HUP INT TERM
+    trap '
+        trap "" HUP INT TERM
+        if [[ "${switched}" == true ]]; then
+            for suffix in crt key; do
+                if [[ -e "${stage}/old.${suffix}" ]]; then
+                    mv -fT -- "${stage}/old.${suffix}" "${live}.${suffix}" || failed=true
+                else
+                    rm -f -- "${live}.${suffix}" || failed=true
+                fi
+            done
+            if [[ "${failed}" == false && "${restarting}" == true ]]; then
+                xray_agent_restore_service_state active || failed=true
+            fi
+            if [[ "${failed}" == true ]]; then
+                echoContent red " ---> 证书恢复不完整，请检查服务和 ${stage}" >&2
+                exit 1
+            fi
+            echoContent red " ---> 未提交证书变更，已恢复原文件" >&2
+        fi
+        rm -rf -- "${stage}"
+    ' EXIT
+    for suffix in crt key; do
+        [[ ! -L "${live}.${suffix}" ]] || return 1
+        if [[ -e "${live}.${suffix}" ]]; then
+            [[ -f "${live}.${suffix}" ]] && cp -p -- "${live}.${suffix}" "${stage}/old.${suffix}" || return 1
+        fi
+        install -m 600 -- "${candidate}.${suffix}" "${stage}/new.${suffix}" || return 1
+    done
+    switched=true
+    for suffix in crt key; do
+        mv -fT -- "${stage}/new.${suffix}" "${live}.${suffix}" || return 1
+    done
+    if [[ "${state}" == active ]]; then
+        xray_agent_xray_config_test || return 1
+        restarting=true
+        xray_agent_restart_xray_verified || return 1
+    fi
+    trap - EXIT
+    rm -rf -- "${stage}" || echoContent yellow " ---> 请检查残留证书目录 ${stage}" >&2
+    echoContent green " ---> 已安装 ${TLSDomain} 证书，使用旧指纹的客户端需刷新订阅"
+)
+
+xray_agent_http_nginx_master() {
+    local listeners
+    [[ -z "$(xray_agent_nginx_external_managers)" ]] || return 1
+    listeners="$(ss -H -lntp 'sport = :80')" || return 1
+    xray_agent_nginx_listener_master "$listeners"
+}
+
+xray_agent_acme_pause_nginx() (
+    local master="$1"
+    shift
+    xray_agent_confirm_danger "这会中断 nginx.service 下所有网站（含 HTTPS），恢复时将加载磁盘配置。确认临时停站？" || return 1
+    if ! nginx -t || [[ "$(xray_agent_http_nginx_master)" != "$master" ]]; then
+        echoContent red " ---> 配置检查失败或监听归属已变化，未停止网站。" >&2
+        return 1
+    fi
+    trap 'exit 1' HUP INT TERM
+    trap '
+        trap "" HUP INT TERM
+        if ! systemctl start nginx.service || ! xray_agent_http_nginx_master >/dev/null; then
+            echoContent red " ---> 无法确认 nginx.service 恢复监听 TCP/80，请立即检查服务和网站！" >&2
+            exit 1
+        fi
+    ' EXIT
+    systemctl stop nginx.service || return 1
+    if [[ "$(xray_agent_port_owner TCP 80)" != 空闲 ]]; then
+        echoContent red " ---> 停站后仍无法确认 80 空闲，取消验证。" >&2
+        return 1
+    fi
+    xray_agent_acme_standalone "$@"
+)
+
+xray_agent_acme_standalone() {
+    if [[ "$1" == --issue ]]; then allowPort 80 || return 1; fi
+    xray_agent_acme_run "$@"
+}
+
+xray_agent_acme_run() (
+    umask 077
+    "${HOME}/.acme.sh/acme.sh" "$@" >>"${XRAY_AGENT_TLS_DIR}/acme.log" 2>&1
+)
+
+xray_agent_acme_http() (
+    local owner choice master record
+    while true; do
+        owner="$(xray_agent_port_owner TCP 80)" || return 1
+        if [[ "$owner" == 空闲 ]]; then
+            xray_agent_acme_standalone "$@"
+            return
+        fi
+        echoContent yellow " ---> ${TLSDomain} 的 HTTP-01 需要 TCP/80，当前：$owner。" >&2
+        if [[ "${renewal_mode:-}" == unattended ]]; then
+            echoContent red " ---> 无人值守续签不停止网站，请在菜单 5 处理。" >&2
+            return 1
+        fi
+        echoContent yellow "1.自行释放 80 后复检"
+        if master="$(xray_agent_http_nginx_master)"; then
+            echoContent yellow "2.临时停止 nginx.service 验证，结束后恢复"
+        fi
+        echoContent yellow "3.改用 DNS-01 API 重新签发（消耗 CA 配额）   0.取消（默认）"
+        read -r -p "请选择:" choice || return 1
+        case "$choice" in
+            1) continue ;;
+            2)
+                [[ -n "$master" ]] || return 1
+                xray_agent_acme_pause_nginx "$master" "$@"
+                return ;;
+            3)
+                record="$(xray_agent_acme_record "$TLSDomain")"
+                if [[ "$1" == --renew ]] && ! awk -F= '/^Le_Alt=/ && $2 !~ /^(\047(no)?\047|no)?$/ {exit 1}' "$record"; then
+                    echoContent red " ---> 原记录包含其他域名，不能按单域名重新签发。" >&2
+                    return 1
+                fi
+                local installSSLType=1 want_wildcard=false sslType="${sslType:-}"
+                switchSSLType || return 1
+                acmeInstallSSL || return 1
+                return 0 ;;
+            *) return 1 ;;
+        esac
+    done
+)
+
+xray_agent_acme_export() {
+    xray_agent_acme_run --install-cert -d "${TLSDomain}" --ecc \
+        --fullchain-file "$1.crt" --key-file "$1.key"
+}
+
+xray_agent_acme_method() {
+    local name="$1" record
+    record="$(xray_agent_acme_record "$name")"
+    local live="${XRAY_AGENT_TLS_DIR}/${name}" candidate="${XRAY_AGENT_TLS_DIR}/.acme-${name}/candidate"
+    [[ -f "$record" && ! -L "$record" && ! -L "${record%/*}" ]] || return 1
+    awk -v live="${live}" -v candidate="${candidate}" -v quote="'" '
+        /^Le_Webroot=/ {
+            method = $0
+            sub(/^Le_Webroot=/, "", method)
+            if (substr(method,1,1) == quote && substr(method,length(method)) == quote)
+                method = substr(method,2,length(method)-2)
+            if (seen++) exit 1
+            count = split(method, methods, ",")
+            if (!count || methods[1] !~ /^(no|dns(_[a-zA-Z0-9_]+)?)$/) exit 1
+            for (idx=2; idx<=count; idx++) if (methods[idx] != methods[1]) exit 1
+        }
+        /^Le_(Real.*Path|ReloadCmd|.*Hook)=/ {
+            key = $0; sub(/=.*/, "", key)
+            value = substr($0,length(key)+2)
+            if (value == quote quote || value == "") next
+            if (key == "Le_RealKeyPath") ext = ".key"
+            else if (key == "Le_RealFullChainPath") ext = ".crt"
+            else exit 1
+            if (value == quote live ext quote) path = live
+            else if (value == quote candidate ext quote) path = candidate
+            else exit 1
+            if (paths[ext] != "") exit 1
+            paths[ext] = path
+        }
+        END {
+            if (!seen || !paths[".key"] || paths[".key"] != paths[".crt"]) exit 1
+            print methods[1]
+        }
+    ' "${record}"
+}
+
+xray_agent_cert_obtain() (
+    local action="$1" host="$2" renew_command=xray_agent_acme_run
+    local record method=
+    record="$(xray_agent_acme_record "$TLSDomain")"
+    local output="${XRAY_AGENT_TLS_DIR}/.acme-${TLSDomain}" live="${XRAY_AGENT_TLS_DIR}/${TLSDomain}"
+    local candidate="${output}/candidate" status=0
+    local -a force=()
+    umask 077
+    [[ -x "${HOME}/.acme.sh/acme.sh" && ! -L "${output}" ]] || return 1
+    if [[ -e "${record}" || -L "${record}" ]] && ! method="$(xray_agent_acme_method "$TLSDomain")"; then
+        echoContent red " ---> ACME 记录无法确认归属、验证方式不支持或含外部钩子，拒绝覆盖: ${record}" >&2
+        return 1
+    fi
+    mkdir -p -m 700 -- "${output}" || return 1
+    [[ ! -L "${candidate}.crt" && ! -L "${candidate}.key" ]] || return 1
+    rm -f -- "${candidate}.crt" "${candidate}.key" || return 1
+    trap 'rm -f -- "${candidate}.crt" "${candidate}.key"' EXIT
+    if [[ "${action}" == issue ]]; then
+        acmeInstallSSL || return 1
     else
-        TLSDomain=$1
-        updateTLSCertificate "${TLSDomain}"
+        [[ -f "${record}" ]] || return 1
+        xray_agent_acme_export "${candidate}" || return 1
+        if [[ "${action}" == renew ]] &&
+            openssl x509 -in "${candidate}.crt" -noout -checkend 1209600 >/dev/null 2>&1; then
+            xray_agent_cert_publish "${candidate}" "${host}"
+            return $?
+        fi
+        if [[ "$method" == dns ]]; then
+            echoContent red " ---> ${TLSDomain} 使用手动 TXT，请用菜单 5 重新签发，无法无人值守续签" >&2
+            return 1
+        fi
+        if [[ "$method" == no ]]; then renew_command=xray_agent_acme_http; fi
+        [[ "${action}" != force ]] || force=(--force)
+        "$renew_command" --renew -d "${TLSDomain}" --ecc "${force[@]}" || status=$?
+        if [[ "${status}" == 2 && "${action}" == renew ]] &&
+            xray_agent_cert_pair_valid "${live}" "${host}"; then
+            echoContent yellow " ---> ${TLSDomain} 仍在有效期内，acme.sh 本次跳过续签"
+            return 0
+        fi
+        [[ "${status}" == 0 ]] || return 1
+    fi
+    xray_agent_acme_export "${candidate}" || return 1
+    xray_agent_cert_publish "${candidate}" "${host}"
+)
+
+installTLS() {
+    local host="${domain}" name candidate
+    local -a names=("${host}" "${TLSDomain:-}")
+    if [[ "${2:-}" != hysteria2 ]]; then
+        names+=("${host#*.}")
+    fi
+    local installSSLType="${installSSLType:-}" sslType="${sslType:-}"
+    local want_wildcard="${want_wildcard:-false}"
+    xray_agent_cert_domain_valid "${host}" || return 1
+    mkdir -p -- "${XRAY_AGENT_TLS_DIR}" || return 1
+    if [[ "${2:-}" != apply ]]; then
+        for name in "${names[@]}"; do
+            xray_agent_cert_domain_valid "${name}" || continue
+            candidate="${XRAY_AGENT_TLS_DIR}/${name}"
+            if xray_agent_cert_pair_valid "${candidate}" "${host}"; then
+                TLSDomain="${name}"
+                updateTLSCertificate "${name}" renew "${host}"
+                return $?
+            fi
+        done
+        TLSDomain="${host}"
+        if [[ -f "$(xray_agent_acme_record "$host")" ]]; then
+            xray_agent_cert_obtain renew "${host}"
+            return $?
+        fi
+        if [[ -e "${XRAY_AGENT_TLS_DIR}/${host}.crt" || -e "${XRAY_AGENT_TLS_DIR}/${host}.key" ]]; then
+            echoContent red " ---> 本地证书无效，请用菜单 5 重新申请或修复 ${host}" >&2
+            return 1
+        fi
+        if [[ -z "${installSSLType}" ]]; then
+            xray_agent_cert_preflight "${host}" false || return 1
+            xray_agent_cert_select_apply_method || return 1
+        fi
+    fi
+    xray_agent_ensure_acme_tools || return 1
+    switchSSLType || return 1
+    if ! xray_agent_cert_obtain issue "${host}"; then
+        echoContent red " ---> 签发或安装失败，请检查 ${XRAY_AGENT_TLS_DIR}/acme.log" >&2
+        return 1
     fi
 }
 
 updateTLSCertificate() {
-    local TLSDomain=$1
-    if [[ -d "$HOME/.acme.sh/${TLSDomain}_ecc" && -f "$HOME/.acme.sh/${TLSDomain}_ecc/${TLSDomain}.key" && -f "$HOME/.acme.sh/${TLSDomain}_ecc/${TLSDomain}.cer" ]]; then
-        modifyTime=$(stat --format=%z "$HOME/.acme.sh/${TLSDomain}_ecc/${TLSDomain}.cer")
-        modifyTime=$(date +%s -d "${modifyTime}")
-        currentTime=$(date +%s)
-        ((stampDiff = currentTime - modifyTime))
-        ((days = stampDiff / 86400))
-        sslRenewalDays=90
-        ((remainingDays = sslRenewalDays - days))
-        if [[ ${remainingDays} -le 14 ]]; then
-            handleNginx stop
-            handleXray stop
-            sudo "$HOME/.acme.sh/acme.sh" --cron --home "$HOME/.acme.sh" -d "${TLSDomain}"
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${TLSDomain}" --fullchainpath /etc/xray-agent/tls/"${TLSDomain}.crt" --keypath /etc/xray-agent/tls/"${TLSDomain}.key" --ecc
-            reloadCore
-            handleNginx start
-        fi
+    local TLSDomain="$1" action="${2:-renew}" host="${3:-$1}"
+    local live="${XRAY_AGENT_TLS_DIR}/${TLSDomain}"
+    xray_agent_cert_domain_valid "${TLSDomain}" || return 1
+    if [[ "${action}" == renew ]] && xray_agent_cert_pair_valid "${live}" "${host}" &&
+        openssl x509 -in "${live}.crt" -noout -checkend 1209600 >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ ! -f "$(xray_agent_acme_record "$TLSDomain")" ]]; then
+        echoContent yellow " ---> ${TLSDomain} 没有 ACME 记录，请手动维护证书" >&2
+        xray_agent_cert_pair_valid "${live}" "${host}"
+        return $?
+    fi
+    if ! xray_agent_cert_obtain "${action}" "${host}"; then
+        echoContent red " ---> ${TLSDomain} 续签失败，请检查 ${XRAY_AGENT_TLS_DIR}/acme.log" >&2
+        return 1
     fi
 }
 
+xray_agent_cert_recovery_clear() {
+    local pending
+    for pending in "${XRAY_AGENT_TLS_DIR}"/.rotate.*; do
+        [[ -d "${pending}" ]] || continue
+        echoContent red " ---> 请先核对未完成的证书切换及旧文件：${pending}" >&2
+        return 1
+    done
+}
+
+renewalTLS() (
+    local file name host failed=false renewal_mode="${3:-interactive}"
+    local -A names=()
+    xray_agent_runtime_lock -x || return 1
+    xray_agent_cert_recovery_clear || return 1
+    for file in "${XRAY_AGENT_TLS_DIR}"/*.crt; do
+        [[ -f "${file}" ]] || continue
+        name="${file##*/}"
+        xray_agent_cert_domain_valid "${name%.crt}" || { echoContent red " ---> 无效证书文件名: ${file}" >&2; failed=true; continue; }
+        names["${name%.crt}"]=1
+    done
+    for file in "$(xray_agent_tls_inbound_file)" "$(xray_agent_hysteria2_inbound_file)"; do
+        [[ -f "${file}" ]] || continue
+        name="$(xray_agent_tls_domain_from_inbound "${file}")" || return 1
+        xray_agent_cert_domain_valid "${name}" || return 1
+        names["${name}"]=1
+    done
+    for name in "${!names[@]}"; do
+        [[ "$1" == all || "$1" == "${name}" ]] || continue
+        host="${name}"
+        if [[ "${name}" == "${TLSDomain:-}" && -n "${domain:-}" ]]; then
+            host="${domain}"
+        fi
+        updateTLSCertificate "${name}" "${2:-renew}" "${host}" || failed=true
+    done
+    [[ "${failed}" == false ]]
+)
+
 xray_agent_cert_force_renew_all() {
-    local cert_domain
     if ! xray_agent_confirm_danger "强制续签会触发 CA 频率限制风险，确认继续？"; then
         echoContent yellow " ---> 已取消"
         return 0
     fi
-    handleNginx stop
-    handleXray stop
-    while IFS= read -r cert_domain; do
-        [[ -n "${cert_domain}" ]] || continue
-        if [[ -d "$HOME/.acme.sh/${cert_domain}_ecc" ]]; then
-            echoContent yellow " ---> 强制续签 ${cert_domain}"
-            sudo "$HOME/.acme.sh/acme.sh" --renew -d "${cert_domain}" --force --ecc 2>&1 | tee -a "${XRAY_AGENT_TLS_DIR}/acme.log" >/dev/null
-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${cert_domain}" --fullchainpath "${XRAY_AGENT_TLS_DIR}/${cert_domain}.crt" --keypath "${XRAY_AGENT_TLS_DIR}/${cert_domain}.key" --ecc
-        else
-            echoContent yellow " ---> 跳过 ${cert_domain}: acme 记录缺失"
-        fi
-    done < <(xray_agent_cert_inventory_domains)
-    reloadCore
-    handleNginx start
+    renewalTLS all force
 }
 
 removeCert() {
-    mapfile -t certificates < <(for certFile in /etc/xray-agent/tls/*.crt; do [[ -f "${certFile}" ]] && basename "$certFile" .crt; done)
-    if [[ "${#certificates[@]}" -eq 0 ]]; then
+    local -a certificates=()
+    local file selected index
+    for file in "${XRAY_AGENT_TLS_DIR}"/*.crt; do
+        [[ -f "${file}" ]] || continue
+        file="${file##*/}"
+        certificates+=("${file%.crt}")
+        echo "${#certificates[@]}: ${file%.crt}"
+    done
+    if (( ! ${#certificates[@]} )); then
         echoContent yellow " ---> 暂无可删除证书"
         return 0
     fi
-    for i in "${!certificates[@]}"; do
-        echo "$((i + 1)): ${certificates[$i]}"
-    done
-    read -r -p "请选择要删除的证书编号[仅支持单个删除]:" delCertificateIndex
-    delCertificateIndex=$((delCertificateIndex - 1))
-    if [[ ${delCertificateIndex} -lt 0 || ${delCertificateIndex} -ge ${#certificates[@]} ]]; then
+    read -r -p "请选择要删除的证书编号[仅支持单个删除]:" index || return 1
+    if ! xray_agent_positive_integer "${index}" || (( index > ${#certificates[@]} )); then
         echoContent red " ---> 选择错误"
-    else
-        xray_agent_confirm_action "确认删除证书 ${certificates[$delCertificateIndex]}？" "n" || return 0
-        sudo rm -f "/etc/xray-agent/tls/${certificates[$delCertificateIndex]}.crt" "/etc/xray-agent/tls/${certificates[$delCertificateIndex]}.key"
+        return 1
     fi
+    selected="${certificates[index-1]}"
+    file="${XRAY_AGENT_TLS_DIR}/${selected}"
+    if xray_agent_cert_in_use "${file}"; then
+        echoContent red " ---> 证书仍被配置引用或配置不可读，不能删除" >&2
+        return 1
+    fi
+    xray_agent_confirm_action "确认删除本地证书 ${selected} 和私钥？" "n" || return 0
+    rm -f -- "${file}.crt" "${file}.key"
 }
 
 manageCert() {
-    if [[ ! -x "$HOME/.acme.sh/acme.sh" ]]; then
-        xray_agent_error " ---> 未安装，请使用脚本安装"
-    fi
+    xray_agent_runtime_lock -x || return 1
+    xray_agent_cert_recovery_clear || return 1
     local manageCertStatus input_domain default_domain wildcard_status
     xray_agent_tool_status_header "证书管理"
     xray_agent_cert_inventory
@@ -735,12 +940,11 @@ manageCert() {
             else
                 read -r -p "域名:" input_domain
             fi
-            if xray_agent_prompt_yes_no "是否申请通配证书(*.$(xray_agent_cert_base_domain "${input_domain}"))？" "y"; then
+            if xray_agent_prompt_yes_no "是否同时申请通配证书(*.$(xray_agent_cert_normalize_domain "${input_domain}"))？" "n"; then
                 wildcard_status="y"
             else
                 wildcard_status="n"
             fi
-            installSSLType=
             xray_agent_cert_apply "${input_domain}" "$([[ "${wildcard_status}" == "y" ]] && printf true || printf false)"
             ;;
         2)
@@ -798,55 +1002,15 @@ xray_agent_reality_tls_ping_allowed_domains_from_output() {
         paste -sd, -
 }
 
-xray_agent_reality_tls_ping_cert_length_from_output() {
-    awk -F ':' '
-        /Certificate chain.s total length/ {
-            value = $2
-            gsub(/[^0-9]/, "", value)
-            if (value != "") {
-                last = value
-            }
+xray_agent_reality_tls_ping_field() {
+    awk -v field="$1:" '
+        index($0, field) {
+            value = substr($0, index($0, field) + length(field))
+            sub(/^[[:space:]]+/, "", value)
+            if (value != "") last = value
         }
-        END {
-            if (last != "") {
-                print last
-            }
-        }
-    ' <<<"$1"
-}
-
-xray_agent_reality_tls_ping_tls_version_from_output() {
-    awk -F ':' '
-        /TLS Version:/ {
-            value = $2
-            gsub(/^[[:space:]]+/, "", value)
-            if (value != "") {
-                last = value
-            }
-        }
-        END {
-            if (last != "") {
-                print last
-            }
-        }
-    ' <<<"$1"
-}
-
-xray_agent_reality_tls_ping_pq_from_output() {
-    awk -F ':' '
-        /TLS Post-Quantum key exchange:/ {
-            value = $2
-            gsub(/^[[:space:]]+/, "", value)
-            if (value != "") {
-                last = value
-            }
-        }
-        END {
-            if (last != "") {
-                print last
-            }
-        }
-    ' <<<"$1"
+        END { if (last != "") print last }
+    ' <<<"$2"
 }
 
 xray_agent_reality_tls_ping_summary() {
@@ -864,9 +1028,9 @@ xray_agent_reality_tls_ping_summary() {
     else
         handshake_status="未知"
     fi
-    tls_version="$(xray_agent_reality_tls_ping_tls_version_from_output "${tls_ping_output}")"
-    pq_status="$(xray_agent_reality_tls_ping_pq_from_output "${tls_ping_output}")"
-    cert_length="$(xray_agent_reality_tls_ping_cert_length_from_output "${tls_ping_output}")"
+    tls_version="$(xray_agent_reality_tls_ping_field 'TLS Version' "${tls_ping_output}")"
+    pq_status="$(xray_agent_reality_tls_ping_field 'TLS Post-Quantum key exchange' "${tls_ping_output}")"
+    cert_length="$(xray_agent_reality_tls_ping_certificate_length_from_output <<<"${tls_ping_output}")"
     san_count="$(xray_agent_csv_to_lines "${XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS:-}" | awk 'END {print NR + 0}')"
 
     echoContent yellow " ---> Xray 官方 TLS 检查摘要:"
@@ -891,26 +1055,11 @@ xray_agent_print_reality_allowed_domains() {
 }
 
 xray_agent_reality_tls_ping_run() {
-    local target="$1"
-    local host="${target%%:*}"
-    local tls_ping_result status=0
-    XRAY_AGENT_REALITY_TLS_PING_OUTPUT=
     XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS=
-    XRAY_AGENT_REALITY_TLS_PING_TARGET="${target}"
-
-    if [[ -n "${XRAY_AGENT_TEST_REALITY_TLS_PING_OUTPUT+x}" ]]; then
-        tls_ping_result="${XRAY_AGENT_TEST_REALITY_TLS_PING_OUTPUT}"
-    elif [[ -z "${ctlPath:-}" || ! -x "${ctlPath}" ]]; then
-        return 2
-    elif command -v timeout >/dev/null 2>&1; then
-        tls_ping_result="$(timeout 15 "${ctlPath}" tls ping "${host}" 2>&1)" || status=$?
-    else
-        tls_ping_result="$("${ctlPath}" tls ping "${host}" 2>&1)" || status=$?
-    fi
-
-    XRAY_AGENT_REALITY_TLS_PING_OUTPUT="${tls_ping_result}"
-    XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS="$(xray_agent_reality_tls_ping_allowed_domains_from_output "${tls_ping_result}")"
-    return "${status}"
+    XRAY_AGENT_REALITY_TLS_PING_TARGET="$1"
+    XRAY_AGENT_REALITY_TLS_PING_OUTPUT="$(xray_agent_reality_tls_ping_output "$1")" || return 1
+    XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS="$(xray_agent_reality_tls_ping_allowed_domains_from_output "${XRAY_AGENT_REALITY_TLS_PING_OUTPUT}")"
+    [[ -n "${XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS}" ]]
 }
 
 xray_agent_reality_certificate_flight_probe() {
@@ -1060,7 +1209,7 @@ xray_agent_validate_reuse_reality_target() {
     local target="$1"
     local host="${target%%:*}"
     local target_port="${target##*:}"
-    local tls_ping_output tls_version pq_status cert_length certificate_flight_status status="ok" reason="Reality 目标站点检查通过"
+    local tls_ping_output tls_version pq_status certificate_flight_status status="ok" reason="Reality 目标站点检查通过"
     XRAY_AGENT_REALITY_TLS_PING_OUTPUT=
     XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS=
 
@@ -1068,30 +1217,17 @@ xray_agent_validate_reuse_reality_target() {
         xray_agent_reuse_result block "Reality 目标站点必须写成 域名:端口，例如 addons.mozilla.org:443"
         return 1
     fi
-    if ! xray_agent_validate_domain "${host}" || ! xray_agent_validate_port "${target_port}"; then
+    if [[ "${target}" != "${host}:${target_port}" ]] || ! xray_agent_cert_domain_valid "${host}" || ! xray_agent_validate_port "${target_port}"; then
         xray_agent_reuse_result block "Reality 目标站点格式不正确，请检查域名和端口"
         return 1
     fi
 
-    # Xray tls ping is the primary source for TCP reachability, TLS version,
-    # certificate SAN, certificate chain, and official PQ detection.
     if ! xray_agent_reality_tls_ping_run "${target}"; then
-        if [[ -z "${XRAY_AGENT_REALITY_TLS_PING_OUTPUT}" ]]; then
-            xray_agent_reuse_result warn "无法运行 Xray 官方 TLS 检查，请确认 Xray-core 文件存在"
-            return 0
-        fi
+        xray_agent_reuse_result block "Xray TLS 检查未能确认带 SNI 的握手及证书域名，请检查核心、目标站点和端口"
+        return 1
     fi
-
     tls_ping_output="${XRAY_AGENT_REALITY_TLS_PING_OUTPUT}"
-    if [[ -z "${tls_ping_output}" ]]; then
-        xray_agent_reuse_result block "Xray 官方 TLS 检查没有返回结果，无法确认目标站点可用"
-        return 1
-    fi
-    if ! grep -qi "Handshake succeeded" <<<"${tls_ping_output}"; then
-        xray_agent_reuse_result block "Xray 官方 TLS 检查未握手成功"
-        return 1
-    fi
-    tls_version="$(xray_agent_reality_tls_ping_tls_version_from_output "${tls_ping_output}")"
+    tls_version="$(xray_agent_reality_tls_ping_field 'TLS Version' "${tls_ping_output}")"
     if [[ "${tls_version}" != "TLS 1.3" ]]; then
         xray_agent_reuse_result block "Reality 目标站点必须支持 TLS 1.3，当前识别为 ${tls_version:-未知}"
         return 1
@@ -1108,32 +1244,19 @@ xray_agent_validate_reuse_reality_target() {
         reason="${XRAY_AGENT_REALITY_CERTIFICATE_FLIGHT_REASON}"
     fi
 
-    cert_length="$(xray_agent_reality_tls_ping_cert_length_from_output "${tls_ping_output}")"
-    pq_status="$(xray_agent_reality_tls_ping_pq_from_output "${tls_ping_output}")"
-    if [[ "${pq_status}" =~ ^false ]]; then
-        status="warn"
-        reason="目标站点未检测到后量子密钥交换；基础 Reality 可用性不由此决定，但不会启用完整 PQ 增强"
-    fi
-    if [[ -n "${cert_length}" && "${cert_length}" =~ ^[0-9]+$ && "${cert_length}" -lt 3500 ]]; then
-        status="warn"
-        reason="目标站点证书链较短（${cert_length}），基础 Reality 可用性不由此决定，但不会启用 pqv"
+    pq_status="$(xray_agent_reality_target_pq_status_json "$target")" || return 1
+    if ! jq -e '.summary == "complete"' <<<"$pq_status" >/dev/null; then
+        [[ "$status" == warn ]] || reason=
+        status=warn
+        reason="${reason:+$reason；}$(jq -r '.reason' <<<"$pq_status")"
     fi
 
     xray_agent_reuse_result "${status}" "${reason}"
 }
 
 xray_agent_domain_matches_allowed_name() {
-    local server_name="$1"
-    local allowed_name="$2"
-    if [[ "${server_name}" == "${allowed_name}" ]]; then
-        return 0
-    fi
-    if [[ "${allowed_name}" == \*.* ]]; then
-        local suffix="${allowed_name#\*.}"
-        [[ "${server_name}" == *".${suffix}" && "${server_name}" != "${suffix}" ]]
-        return $?
-    fi
-    return 1
+    local server_name="${1,,}" allowed_name="${2,,}"
+    [[ "${server_name}" == "${allowed_name}" || "*.${server_name#*.}" == "${allowed_name}" ]]
 }
 
 xray_agent_validate_reuse_server_names() {
@@ -1147,15 +1270,15 @@ xray_agent_validate_reuse_server_names() {
         return 1
     fi
     while IFS= read -r server_name; do
-        if ! xray_agent_validate_domain "${server_name}"; then
+        if ! xray_agent_cert_domain_valid "${server_name}"; then
             xray_agent_reuse_result block "serverName/SNI 不合法: ${server_name}"
             return 1
         fi
     done < <(xray_agent_csv_to_lines "${normalized_csv}")
 
     if [[ -z "${allowed_domains_csv}" ]]; then
-        xray_agent_reuse_result warn "未能识别目标证书允许的域名，无法自动核对 serverNames/SNI"
-        return 0
+        xray_agent_reuse_result block "未能识别目标证书允许的域名，无法自动核对 serverNames/SNI"
+        return 1
     fi
 
     while IFS= read -r server_name; do
@@ -1218,10 +1341,8 @@ initTLSRealityConfig() {
     local previous_reality_target previous_reality_server_names reuse_status reuse_reason allowed_domains server_names_input
     previous_reality_target="${RealityDestDomain:-}"
     previous_reality_server_names="${RealityServerNames:-}"
-    if declare -F xray_agent_nginx_reality_default_target >/dev/null 2>&1; then
-        default_reality_target="$(xray_agent_nginx_reality_default_target)"
-        default_reality_server_name="$(xray_agent_nginx_reality_default_host)"
-    fi
+    default_reality_target="$(xray_agent_nginx_reality_default_target)"
+    default_reality_server_name="$(xray_agent_nginx_reality_default_host)"
     while true; do
         historyDestStatus="n"
         if [[ -n "${previous_reality_target}" ]]; then
@@ -1235,6 +1356,7 @@ initTLSRealityConfig() {
                 historyDestStatus="y"
                 xray_agent_blank
                 echoContent green " ---> 使用上次 Reality 目标站点: ${RealityDestDomain}"
+                break
             else
                 previous_reality_target=
                 xray_agent_blank
@@ -1249,7 +1371,7 @@ initTLSRealityConfig() {
                 echoContent skyBlue " ---> 请输入 Reality 目标站点，例如: addons.mozilla.org:443"
             fi
             xray_agent_blank
-            read -r -p '请输入:' inputRealityDestDomain
+            read -r -p '请输入:' inputRealityDestDomain || return 1
             RealityDestDomain="${inputRealityDestDomain:-${default_reality_target:-}}"
         fi
 
@@ -1268,6 +1390,9 @@ initTLSRealityConfig() {
     done
 
     xray_agent_blank
+    if [[ "$RealityDestDomain" != "$default_reality_target" ]]; then
+        default_reality_server_name=
+    fi
     echoContent skyBlue " >配置客户端可用的 serverNames/SNI"
     xray_agent_blank
     allowed_domains="${XRAY_AGENT_REALITY_TLS_PING_ALLOWED_DOMAINS:-}"
@@ -1293,7 +1418,7 @@ initTLSRealityConfig() {
             echoContent yellow " ---> 已注册真实网站默认 serverNames/SNI: ${default_reality_server_name}"
         fi
         xray_agent_blank
-        read -r -p "serverNames/SNI[回车使用 ${default_reality_server_name:-${RealityDestDomain%%:*}}]:" server_names_input
+        read -r -p "serverNames/SNI[回车使用 ${default_reality_server_name:-${RealityDestDomain%%:*}}]:" server_names_input || return 1
         server_names_input="${server_names_input:-${default_reality_server_name:-${RealityDestDomain%%:*}}}"
         if xray_agent_validate_reuse_server_names "${server_names_input}" "${allowed_domains}"; then
             RealityServerNames="$(xray_agent_reality_server_names_quote_csv "${server_names_input}")"

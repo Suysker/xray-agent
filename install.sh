@@ -2,7 +2,8 @@
 
 export LANG=en_US.UTF-8
 
-SCRIPT_DIR=$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT_DIR="$(realpath -e -- "${BASH_SOURCE[0]}")" || { return 1 2>/dev/null || exit 1; }
+SCRIPT_DIR="${SCRIPT_DIR%/*}"
 export XRAY_AGENT_PROJECT_ROOT="${SCRIPT_DIR}"
 
 XRAY_AGENT_PROJECT_REPO="${XRAY_AGENT_PROJECT_REPO:-https://github.com/Suysker/xray-agent}"
@@ -61,32 +62,20 @@ xray_agent_ensure_jq_on_path() {
     done
 }
 
+XRAY_AGENT_MODULES=(
+    common network network_policy runtime system tls core egress xray_hardening
+    nginx_state nginx_preflight nginx_render nginx features apps external
+    routing protocols accounts backup subscription installer configuration cli
+)
+
 xray_agent_runtime_layout_complete() {
-    local required_path
+    local required_path module
+    for module in "${XRAY_AGENT_MODULES[@]}"; do
+        [[ -f "$SCRIPT_DIR/lib/$module.sh" && -r "$SCRIPT_DIR/lib/$module.sh" ]] || return 1
+    done
     for required_path in \
-        "${SCRIPT_DIR}/lib/common.sh" \
-        "${SCRIPT_DIR}/lib/network.sh" \
-        "${SCRIPT_DIR}/lib/network_policy.sh" \
-        "${SCRIPT_DIR}/lib/runtime.sh" \
-        "${SCRIPT_DIR}/lib/system.sh" \
-        "${SCRIPT_DIR}/lib/tls.sh" \
-        "${SCRIPT_DIR}/lib/core.sh" \
-        "${SCRIPT_DIR}/lib/egress.sh" \
-        "${SCRIPT_DIR}/lib/xray_hardening.sh" \
-        "${SCRIPT_DIR}/lib/nginx_state.sh" \
-        "${SCRIPT_DIR}/lib/nginx_preflight.sh" \
-        "${SCRIPT_DIR}/lib/nginx_render.sh" \
-        "${SCRIPT_DIR}/lib/nginx.sh" \
-        "${SCRIPT_DIR}/lib/protocols.sh" \
-        "${SCRIPT_DIR}/lib/accounts.sh" \
-        "${SCRIPT_DIR}/lib/backup.sh" \
-        "${SCRIPT_DIR}/lib/subscription.sh" \
-        "${SCRIPT_DIR}/lib/routing.sh" \
-        "${SCRIPT_DIR}/lib/features.sh" \
-        "${SCRIPT_DIR}/lib/apps.sh" \
-        "${SCRIPT_DIR}/lib/external.sh" \
-        "${SCRIPT_DIR}/lib/installer.sh" \
-        "${SCRIPT_DIR}/lib/cli.sh" \
+        "${SCRIPT_DIR}/VERSION" \
+        "${SCRIPT_DIR}/lib/clash.jq" \
         "${SCRIPT_DIR}/profiles/install" \
         "${SCRIPT_DIR}/profiles/protocol" \
         "${SCRIPT_DIR}/profiles/subscription/rules.json" \
@@ -101,47 +90,45 @@ xray_agent_runtime_layout_complete() {
 }
 
 xray_agent_download_bootstrap_archive() {
-    local archive_path="$1"
-    local archive_source="${XRAY_AGENT_BOOTSTRAP_ARCHIVE:-}"
-
-    if [[ -n "${archive_source}" && -f "${archive_source}" ]]; then
-        cp "${archive_source}" "${archive_path}"
-        return 0
-    fi
-
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "${archive_source:-${XRAY_AGENT_BOOTSTRAP_ARCHIVE_URL}}" -o "${archive_path}"
+    local archive_path="$1" archive_source="$2"
+    if [[ -f "$archive_source" ]]; then
+        cp -- "$archive_source" "$archive_path"
+    elif declare -F xray_agent_download_url_to_file >/dev/null; then
+        xray_agent_download_url_to_file "$archive_source" "$archive_path" "xray-agent 更新包"
+    elif command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$archive_source" -o "$archive_path"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "${archive_path}" "${archive_source:-${XRAY_AGENT_BOOTSTRAP_ARCHIVE_URL}}"
+        wget -q -O "$archive_path" "$archive_source"
     else
         echo "curl or wget is required to bootstrap xray-agent" >&2
         return 1
     fi
 }
 
-xray_agent_bootstrap_full_layout() {
-    local temp_dir archive_path layout_script target_root
-    target_root="${XRAY_AGENT_BOOTSTRAP_TARGET_ROOT}"
-    temp_dir="$(mktemp -d)"
-    archive_path="${temp_dir}/xray-agent.tar.gz"
-
-    xray_agent_download_bootstrap_archive "${archive_path}" || return 1
-    tar -m -xzf "${archive_path}" -C "${temp_dir}"
-
-    layout_script="$(find "${temp_dir}" -mindepth 3 -maxdepth 4 -path "*/packaging/install-layout.sh" -print -quit)"
-    if [[ -z "${layout_script}" ]]; then
-        echo "Downloaded xray-agent archive does not contain packaging/install-layout.sh" >&2
+xray_agent_install_archive() (
+    local target_root="$1" archive_source="$2" temp_dir archive_path
+    local -a installers
+    temp_dir="$(mktemp -d)" || return 1
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    archive_path="$temp_dir/xray-agent.tar.gz"
+    xray_agent_download_bootstrap_archive "$archive_path" "$archive_source" || return 1
+    tar -m -xzf "$archive_path" -C "$temp_dir" || return 1
+    shopt -s nullglob
+    installers=("$temp_dir"/*/packaging/install-layout.sh)
+    if [[ "${#installers[@]}" != 1 || ! -f "${installers[0]}" ]]; then
+        echo "xray-agent 安装包目录结构错误" >&2
         return 1
     fi
+    bash "${installers[0]}" "$target_root"
+)
 
-    bash "${layout_script}" "${target_root}"
-    chmod 700 "${target_root}/install.sh"
-    if [[ "${XRAY_AGENT_BOOTSTRAP_NO_EXEC:-false}" == "true" ]]; then
-        rm -rf "${temp_dir}"
+xray_agent_bootstrap_full_layout() {
+    local target_root="$XRAY_AGENT_BOOTSTRAP_TARGET_ROOT"
+    xray_agent_install_archive "$target_root" "${XRAY_AGENT_BOOTSTRAP_ARCHIVE:-$XRAY_AGENT_BOOTSTRAP_ARCHIVE_URL}" || return 1
+    if [[ "${XRAY_AGENT_BOOTSTRAP_NO_EXEC:-false}" == true ]]; then
         exit 0
     fi
-    rm -rf "${temp_dir}"
-    exec bash "${target_root}/install.sh" "$@"
+    exec bash "$target_root/install.sh" "$@"
 }
 
 if ! xray_agent_runtime_layout_complete; then
@@ -149,36 +136,21 @@ if ! xray_agent_runtime_layout_complete; then
         echo "xray-agent runtime layout is incomplete; execute install.sh to bootstrap the full layout" >&2
         return 1
     fi
-    xray_agent_bootstrap_full_layout "$@"
+    if [[ "${1:-}" == ValidateUpgrade || "${1:-}" == RefreshXrayService ]]; then
+        echo "xray-agent 安装包不完整，无法执行 $1" >&2
+        exit 1
+    fi
+    xray_agent_bootstrap_full_layout "$@" || exit 1
 fi
 
 xray_agent_ensure_jq_on_path
 
-for module_file in \
-    "${SCRIPT_DIR}/lib/common.sh" \
-    "${SCRIPT_DIR}/lib/network.sh" \
-    "${SCRIPT_DIR}/lib/network_policy.sh" \
-    "${SCRIPT_DIR}/lib/runtime.sh" \
-    "${SCRIPT_DIR}/lib/system.sh" \
-    "${SCRIPT_DIR}/lib/tls.sh" \
-    "${SCRIPT_DIR}/lib/core.sh" \
-    "${SCRIPT_DIR}/lib/egress.sh" \
-    "${SCRIPT_DIR}/lib/xray_hardening.sh" \
-    "${SCRIPT_DIR}/lib/nginx_state.sh" \
-    "${SCRIPT_DIR}/lib/nginx_preflight.sh" \
-    "${SCRIPT_DIR}/lib/nginx_render.sh" \
-    "${SCRIPT_DIR}/lib/nginx.sh" \
-    "${SCRIPT_DIR}/lib/features.sh" \
-    "${SCRIPT_DIR}/lib/apps.sh" \
-    "${SCRIPT_DIR}/lib/external.sh" \
-    "${SCRIPT_DIR}/lib/routing.sh" \
-    "${SCRIPT_DIR}/lib/protocols.sh" \
-    "${SCRIPT_DIR}/lib/accounts.sh" \
-    "${SCRIPT_DIR}/lib/backup.sh" \
-    "${SCRIPT_DIR}/lib/subscription.sh" \
-    "${SCRIPT_DIR}/lib/installer.sh" \
-    "${SCRIPT_DIR}/lib/cli.sh"; do
-    source "${module_file}"
+for module_file in "${XRAY_AGENT_MODULES[@]}"; do
+    if ! source "$SCRIPT_DIR/lib/$module_file.sh"; then
+        echo "无法加载模块：$module_file" >&2
+        if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 1; fi
+        exit 1
+    fi
 done
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

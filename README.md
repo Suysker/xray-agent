@@ -13,7 +13,7 @@ xray-agent 是一个面向 Xray-core 的一体化安装与管理脚本，提供 
 
 xray-agent 的目标不是把所有协议简单堆在一起，而是把常用的 Xray-core 能力做成一套可以长期维护的菜单工具。你可以从同一个菜单完成安装、证书、账号、分享链接、网站回落、路由、WARP、Hysteria2、日志和内核管理，不需要在多个脚本、配置文件和外部项目之间来回切换。
 
-- **一套入口管理多协议**：TLS 套餐默认提供 VLESS TCP Vision、VLESS WS、VMess WS、XHTTP 和 Hysteria2；Reality 套餐默认提供 VLESS TCP Reality 和 XHTTP Reality，并可按需启用 Hysteria2。
+- **一套入口管理多协议**：TLS 套餐默认提供 VLESS TCP Vision、XHTTP 和 Hysteria2；Reality 套餐默认提供 VLESS TCP Reality 和 XHTTP Reality，并可按需启用 Hysteria2。
 - **配置集中管理**：协议、证书、Nginx 和分享链接都由菜单统一处理，减少手动编辑多个配置文件带来的错误。
 - **证书流程更稳**：证书管理会先展示证书库存、解析结果、端口占用和网络栈状态，再推荐 HTTP-01 或 DNS-01，减少因为 DNS、防火墙或端口冲突导致的反复失败。
 - **面向真实网络环境**：安装和路由逻辑会考虑 IPv4-only、IPv6-only、双栈、多公网 IP、WARP 默认路由和 WARP 专用接口等常见 VPS 场景。
@@ -23,31 +23,30 @@ xray-agent 的目标不是把所有协议简单堆在一起，而是把常用的
 ## 功能特性
 
 - 只使用 Xray-core，不引入 sing-box、订阅系统或外部 Hysteria YAML 服务。
-- TLS 套餐默认包含 `VLESS-TCP`、`VLESS-WS`、`VMess-WS`、`XHTTP` 和 Xray-core 内置 `Hysteria2`。
+- Xray-core 最低版本为 `v26.11.9`。升级顺序：菜单 16 备份 → 菜单 15 更新脚本 → 重新运行 `vasma` → 菜单 14 升级核心。请同步更新 Linux 内核。
+- WS/VMess 已退役。先将客户端切换到 XHTTP；只有明确确认后才移除旧入口。无法识别的安装不会猜测转换，请参阅[升级与恢复](docs/reference/REF-001-configuration.md#升级边界)。
 - Reality 套餐默认包含 `VLESS-TCP Reality Vision` 和 `XHTTP Reality`，二者都不依赖 Nginx 或外部回落站点；Reality 主配置完成并重载成功后，可选择继续启用 Hysteria2。
 - 支持多用户管理、分享链接生成、自定义 UUID、端口管理、日志查看、卸载与脚本更新。
 - 支持一键备份/恢复，备份包包含配置、证书和脚本管理的 Nginx 配置，恢复前会先校验。
 - 支持 ACME 证书申请与续签，包含 HTTP-01、DNS-01、Cloudflare、DNSPod、Aliyun 和手动 TXT。
 - 支持 IPv4-only、IPv6-only、双栈、多公网 IP、WARP 专用接口与 WARP 默认路由场景。
 - 支持原生/WARP 四物理出口、TCP/UDP 双栈自动出口、WARP 域名名单及中国大陆域名或 IP 分流开关；UDP 不承诺连接失败后自动回退。
-- 支持 Nginx 网站/反代管理，可优先复用已有本机网站作为浏览器访问时的回落站点；配置写入前会执行检查，失败时回滚。
+- **已有网站先看[共存边界](docs/reference/REF-001-configuration.md#现有网站和反代)**：检测到宝塔、1Panel 或 OpenResty 时不自动管理 Nginx。保留网站的 80/443，可在未安装 TLS 套餐时单独安装 Reality 并选择空闲端口。
 - 443 入口会自动选择合适的 PROXY protocol 模式：确认安全时开启，检测到可能影响已有 HTTPS 网站时关闭，并在菜单中提示原因。
-- 按当前 Xray-core 正式版能力启用 VLESS Encryption、XHTTP Vision flow、REALITY ML-DSA-65、TLS ECH、Hysteria2 优化参数等增强能力；内核不支持或配置测试不通过时，会跳过对应高级项并保留可运行配置。
+- 重装保留现有账号、密钥和有效设置，缺少的选项使用当前默认值。候选配置校验失败时停止，不自动移除加密或重置分流策略。
 
 ## 支持协议
 
 | 套餐 | 协议 | 说明 |
 | --- | --- | --- |
 | TLS | VLESS TCP Vision | TCP/443 入口，负责 TLS 分流与回落 |
-| TLS | VLESS WS TLS | 兼容 WebSocket 客户端和 CDN 场景 |
-| TLS | VMess WS TLS | 保留旧客户端兼容 |
 | TLS | VLESS XHTTP TLS | 默认经 Nginx 反代到本机 Xray |
 | TLS | Hysteria2 | Xray-core 内置协议，默认 UDP/443，可选端口跳跃 |
 | Reality | VLESS TCP Reality Vision | 默认推荐的 Reality 入口 |
 | Reality | VLESS XHTTP Reality | 通过 Reality 回落规则转到本机 XHTTP 入口，不依赖 Nginx |
 | Reality 可选 | Hysteria2 | 复用或申请同域名 TLS 证书 |
 
-更多协议和分享链接说明见 [协议说明](docs/protocols.md)。
+更多协议和分享链接说明见 [协议说明](docs/reference/REF-002-protocols.md)。
 
 ## 系统要求
 
@@ -63,7 +62,7 @@ xray-agent 的目标不是把所有协议简单堆在一起，而是把常用的
 wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/Suysker/xray-agent/master/install.sh" && chmod 700 /root/install.sh && /root/install.sh
 ```
 
-首次只下载单个 `install.sh` 时，脚本会自动铺设完整运行目录。安装完成后可以通过以下命令重新打开菜单：
+首次只下载单个 `install.sh` 时，脚本会自动铺设完整运行目录。以后打开菜单不会用 `~/install.sh` 覆盖已安装的入口。若系统已有同名命令，脚本不会替换它，请直接使用下方运行时入口。否则可用快捷命令重新打开菜单：
 
 ```bash
 vasma
@@ -101,28 +100,28 @@ vasma
 19-25. AdGuardHome、WARP、BBR、测速、回程、流媒体、VPS信息
 ```
 
-完整说明见 [菜单参考](docs/menu-reference.md)。
+完整说明见 [菜单参考](docs/reference/REF-003-menu-reference.md)。
 
 ## 文档
 
 - [快速开始](docs/getting-started.md)
-- [协议说明](docs/protocols.md)
-- [证书管理](docs/certificates.md)
-- [网络与路由](docs/network-routing.md)
+- [协议说明](docs/reference/REF-002-protocols.md)
+- [证书管理](docs/guides/OPS-002-certificates.md)
+- [网络与路由](docs/reference/REF-004-network-routing.md)
 - [IPv4/IPv6 与 WARP 出站现状基线](docs/network-egress-current-state.md)
 - [IPv4/IPv6 与 WARP 四出口架构方案](docs/network-egress-design.md)
-- [菜单参考](docs/menu-reference.md)
-- [配置与目录](docs/configuration.md)
-- [故障排查](docs/troubleshooting.md)
-- [安全与兼容性](docs/security-and-compatibility.md)
+- [菜单参考](docs/reference/REF-003-menu-reference.md)
+- [配置与目录](docs/reference/REF-001-configuration.md)
+- [故障排查](docs/guides/OPS-001-troubleshooting.md)
+- [安全与兼容性](docs/reference/REF-005-security-and-compatibility.md)
 
 ## 注意事项
 
-- 如果域名接入 Cloudflare，使用 TLS/WS/XHTTP/CDN 场景时请确认 SSL/TLS 模式为 Full 或 Full(strict)。
+- 如果域名接入 Cloudflare，使用 TLS/XHTTP/CDN 场景时请确认 SSL/TLS 模式为 Full 或 Full(strict)。
 - Oracle Cloud、GCP、部分云厂商有额外安全组或本机防火墙，请同时检查云控制台和系统防火墙。
 - Hysteria2 默认使用 UDP/443，不会占用 TCP/443；但云防火墙必须单独放行 UDP。启用端口跳跃时，还要在云安全组放行所选 UDP 端口范围，脚本会在本机把跳跃端口转到 UDP/443。
 - Reality 的目标站点应选择真实、稳定、TLS 行为合适的站点；不要把 Reality 目标站点当作自己的证书域名。
-- XHTTP、WS 这类 HTTP 传输可以配合 CDN；Reality TCP、Hysteria2 和普通 TCP TLS 不会默认套用 CDN 或未发布的实验能力。
+- XHTTP可以配合 CDN；Reality TCP、Hysteria2 和普通 TCP TLS 不会默认套用 CDN 或未发布的实验能力。
 - 修改证书、Nginx、端口和路由前，建议先确认当前菜单中的状态提示。
 
 ## License

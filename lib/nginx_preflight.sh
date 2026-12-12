@@ -6,7 +6,7 @@ fi
 
 xray_agent_nginx_script_stream_proxy_protocol_state() {
     local stream_file="${nginxConfigPath:-/etc/nginx/conf.d/}alone.stream"
-    if [[ ! -f "${stream_file}" ]]; then
+    if ! xray_agent_nginx_frontdoor_enabled; then
         printf 'absent\n'
     elif grep -Eq '^[[:space:]]*proxy_protocol[[:space:]]+on[[:space:]]*;' "${stream_file}"; then
         printf 'on\n'
@@ -50,24 +50,23 @@ xray_agent_nginx_config_files() {
 xray_agent_nginx_is_script_config_file() {
     local config_file="$1"
     [[ "${config_file}" == "${nginxConfigPath:-/etc/nginx/conf.d/}alone.conf" ||
-        "${config_file}" == "${nginxConfigPath:-/etc/nginx/conf.d/}alone.stream" ]]
+        "${config_file}" == "${nginxConfigPath:-/etc/nginx/conf.d/}alone.stream" ]] &&
+        xray_agent_nginx_owned "$config_file"
 }
 
 xray_agent_nginx_file_has_proxy_protocol_listen() {
     local config_file="$1"
     awk '
       {
+        sub(/#.*/, "")
         line = tolower($0)
       }
-      line ~ /^[[:space:]]*listen[[:space:]]/ &&
-      line ~ /proxy_protocol/ &&
-      line ~ /(^|[^0-9])443([^0-9]|$)/ {
+      line ~ /^[[:space:]]*listen[[:space:]]+([^;[:space:]]*:)?443([;[:space:]]|$)/ {
+        if (line !~ /[[:space:]]proxy_protocol([;[:space:]]|$)/) unsafe = 1
         found = 1
       }
-      END {
-        exit(found ? 0 : 1)
-      }
-    ' "${config_file}"
+      END { exit !(found && !unsafe) }
+    ' "$config_file"
 }
 
 xray_agent_nginx_file_has_https_listen() {
@@ -92,14 +91,86 @@ xray_agent_nginx_matching_config_files() {
     done < <(xray_agent_nginx_config_files)
 }
 
+xray_agent_nginx_external_managers() {
+    if [[ -d /www/server/panel || -d /www/server/nginx ]] || pgrep -x BT-Panel >/dev/null 2>&1; then
+        printf '宝塔面板\n'
+    fi
+    if [[ -d /opt/1panel ]] || command -v 1pctl >/dev/null || command -v 1panel >/dev/null ||
+        pgrep -x '1panel(-core|-agent)?' >/dev/null 2>&1; then
+        printf '1Panel\n'
+    fi
+    if command -v openresty >/dev/null || [[ -d /usr/local/openresty || -d /etc/openresty ]]; then
+        printf 'OpenResty\n'
+    fi
+}
+
+xray_agent_nginx_owned() {
+    local file="$1" header digest
+    [[ -f "$file" && "$(realpath -e -- "$file")" == "$file" ]] || return 1
+    [[ "$(stat -c %h -- "$file")" == 1 ]] || return 1
+    {
+        IFS= read -r header || return 1
+        digest="$(sha256sum)" || return 1
+    } <"$file"
+    [[ "$header" == "# xray-agent ${file##*/} ${digest%% *}" ]]
+}
+
+xray_agent_nginx_has_managed_site() {
+    xray_agent_nginx_owned "${nginxConfigPath}alone.conf" || xray_agent_nginx_owned "${nginxConfigPath}alone.stream"
+}
+
+xray_agent_nginx_check_targets() {
+    local directory="${1:-$nginxConfigPath}" file
+    if [[ -L "${directory%/}" || "$(realpath -m -- "$directory")" != "${directory%/}" ]]; then
+        echoContent red " ---> Nginx 配置目录不是独立的真实路径：$directory" >&2
+        return 1
+    fi
+    for file in "${directory}"alone.{conf,stream}; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        if ! xray_agent_nginx_owned "$file"; then
+            echoContent red " ---> $file 非托管、已被修改或是链接。请人工核对并移出冲突文件，不会自动覆盖。" >&2
+            return 1
+        fi
+    done
+}
+
+xray_agent_nginx_require_control() {
+    local managers
+    managers="$(xray_agent_nginx_external_managers)"
+    if [[ -n "$managers" ]]; then
+        echoContent red " ---> 检测到 $managers，拒绝自动管理 Nginx。请保留面板站点，使用独立主机或不依赖 Nginx 的单独 REALITY 套餐及空闲端口。" >&2
+        return 1
+    fi
+    xray_agent_nginx_check_targets || return 1
+    if pgrep -x nginx >/dev/null 2>&1 && ! systemctl is-active --quiet nginx.service; then
+        echoContent red " ---> 发现不由 nginx.service 管理的运行实例，拒绝操作。" >&2
+        return 1
+    fi
+    if ! command -v nginx >/dev/null; then
+        if [[ -e /etc/nginx || -L /etc/nginx ]] || systemctl is-active --quiet nginx.service; then
+            echoContent red " ---> 已有 Nginx 环境，拒绝自动安装 Nginx。" >&2
+            return 1
+        fi
+        local port
+        for port in 80 443; do
+            until xray_agent_tcp_port_free "$port"; do
+                echoContent yellow " ---> 安装系统 Nginx 前需确认 TCP/$port 空闲。可取消并自行配置 Nginx，或改选独立 REALITY 套餐。"
+                xray_agent_prompt_port_retry "$port" || return 1
+            done
+        done
+    elif [[ ! -f "${nginxConfigPath}alone.conf" ]]; then
+        xray_agent_confirm_danger "已有 Nginx。允许写入 ${nginxConfigPath}alone.* 并启动或重载整个 nginx.service（会加载所有站点待生效的修改）？" || return 1
+    fi
+}
+
 xray_agent_nginx_detect_frontends_json() {
     {
-        [[ -d /www/server/panel ]] && printf '宝塔面板\n'
-        [[ -d /opt/1panel ]] && printf '1Panel\n'
-        { command -v openresty >/dev/null 2>&1 || [[ -d /usr/local/openresty || -d /etc/openresty ]]; } && printf 'OpenResty\n'
-        { command -v caddy >/dev/null 2>&1 || [[ -d /etc/caddy ]]; } && printf 'Caddy\n'
-        { command -v apache2 >/dev/null 2>&1 || command -v httpd >/dev/null 2>&1 || [[ -d /etc/apache2 || -d /etc/httpd ]]; } && printf 'Apache\n'
-    } | awk '!seen[$0]++' | jq -R -s 'split("\n") | map(select(length > 0))'
+        xray_agent_nginx_external_managers
+        if command -v caddy >/dev/null || [[ -d /etc/caddy ]]; then printf 'Caddy\n'; fi
+        if command -v apache2 >/dev/null || command -v httpd >/dev/null || [[ -d /etc/apache2 || -d /etc/httpd ]]; then
+            printf 'Apache\n'
+        fi
+    } | jq -R -s 'split("\n") | map(select(length > 0))'
 }
 
 xray_agent_nginx_stream_site_stats_json() {
@@ -116,7 +187,7 @@ xray_agent_nginx_stream_site_stats_json() {
 
 xray_agent_nginx_preflight_json() {
     local proxy_json configured script_state port443_owner proxy_files https_files panels stats
-    proxy_json="$(xray_agent_nginx_reverse_proxy_json)"
+    proxy_json="$(xray_agent_nginx_reverse_proxy_json)" || return 1
     configured="$(printf '%s\n' "${proxy_json}" | jq -r '.frontdoor.proxy_protocol // "auto"')"
     script_state="$(xray_agent_nginx_script_stream_proxy_protocol_state)"
     port443_owner="$(xray_agent_port_owner TCP 443 2>/dev/null || printf '未检测\n')"
@@ -145,21 +216,17 @@ xray_agent_nginx_preflight_json() {
 
 xray_agent_nginx_proxy_protocol_recommendation_json() {
     local preflight_json
-    preflight_json="$(xray_agent_nginx_preflight_json)"
+    preflight_json="$(xray_agent_nginx_preflight_json)" || return 1
     printf '%s\n' "${preflight_json}" | jq -c '
       . as $p
       | ($p.proxy_protocol_config_files | length) as $proxy_configs
       | ($p.https_config_files | length) as $https_configs
       | ($p.site_stats.stream_total // 0) as $stream_total
       | ($p.site_stats.stream_unknown_or_unsupported // 0) as $stream_unsafe
-      | if $p.script_stream == "on" then
-          $p + {recommended:"on", source:"alone.stream", reason:"已有脚本托管 alone.stream 明确启用 proxy_protocol on，继续开启"}
-        elif $p.script_stream == "off" then
-          $p + {recommended:"off", source:"alone.stream", reason:"已有脚本托管 alone.stream 未启用 proxy_protocol on，继续关闭"}
-        elif $proxy_configs > 0 then
-          $p + {recommended:"on", source:"nginx-config", reason:"检测到现有网站/面板配置已在 443 listen 中启用 proxy_protocol，默认开启"}
-        elif $stream_unsafe > 0 then
-          $p + {recommended:"off", source:"registered-site", reason:"检测到已注册 HTTPS 后端未声明支持 PROXY protocol，避免打坏后端"}
+      | if $stream_unsafe > 0 then
+          $p + {recommended:"off", source:"registered-site", reason:"已注册 HTTPS 后端未确认支持 PROXY protocol"}
+        elif $https_configs > 0 and $https_configs == $proxy_configs then
+          $p + {recommended:"on", source:"nginx-config", reason:"检测到的 HTTPS 配置均声明 PROXY protocol"}
         elif $stream_total > 0 and $https_configs == 0 then
           $p + {recommended:"on", source:"registered-site", reason:"已注册 HTTPS 后端全部声明支持 PROXY protocol，默认开启"}
         elif $stream_total == 0 and $https_configs == 0 then
@@ -170,22 +237,27 @@ xray_agent_nginx_proxy_protocol_recommendation_json() {
 }
 
 xray_agent_nginx_resolved_proxy_protocol_json() {
-    xray_agent_nginx_proxy_protocol_recommendation_json | jq -c '
+    local recommendation
+    recommendation="$(xray_agent_nginx_proxy_protocol_recommendation_json)" || return 1
+    jq -c --arg mode "${1:-}" '
+      if $mode != "" then .configured = $mode else . end |
       if .configured == "on" then
         . + {resolved:"on", resolved_reason:"用户配置前置 PROXY=on"}
       elif .configured == "off" then
         . + {resolved:"off", resolved_reason:"用户配置前置 PROXY=off"}
       else
         . + {resolved:.recommended, resolved_reason:.reason}
-      end'
+      end' <<<"$recommendation"
 }
 
 xray_agent_nginx_resolved_proxy_protocol_mode() {
-    xray_agent_nginx_resolved_proxy_protocol_json | jq -r '.resolved'
+    xray_agent_nginx_resolved_proxy_protocol_json | jq -er '.resolved | select(.=="on" or .=="off")'
 }
 
 xray_agent_nginx_resolved_proxy_protocol_bool() {
-    if [[ "$(xray_agent_nginx_resolved_proxy_protocol_mode)" == "on" ]]; then
+    local mode
+    mode="$(xray_agent_nginx_resolved_proxy_protocol_mode)" || return 1
+    if [[ "$mode" == on ]]; then
         printf 'true\n'
     else
         printf 'false\n'
@@ -202,7 +274,7 @@ xray_agent_nginx_print_proxy_protocol_preflight() {
     echoContent skyBlue "-------------------------443前置预检-----------------------------"
     echoContent yellow "TCP/443占用: $(printf '%s\n' "${result_json}" | jq -r '.port443_owner')"
     echoContent yellow "脚本 alone.stream: $(printf '%s\n' "${result_json}" | jq -r '.script_stream')"
-    echoContent yellow "前置PROXY配置: $(printf '%s\n' "${result_json}" | jq -r '.configured')  推荐: $(printf '%s\n' "${result_json}" | jq -r '.recommended')  生效: $(printf '%s\n' "${result_json}" | jq -r '.resolved')"
+    echoContent yellow "前置PROXY配置: $(printf '%s\n' "${result_json}" | jq -r '.configured')  推荐: $(printf '%s\n' "${result_json}" | jq -r '.recommended')  预计: $(printf '%s\n' "${result_json}" | jq -r '.resolved')"
     echoContent yellow "原因: $(printf '%s\n' "${result_json}" | jq -r '.resolved_reason')"
     printf '%s\n' "${result_json}" | jq -r '.site_stats | "已注册站点: HTTP 回落=\(.http_total) HTTPS透传=\(.stream_total) HTTPS未知/不支持=\(.stream_unknown_or_unsupported)"' |
         while IFS= read -r line; do echoContent yellow "${line}"; done
@@ -215,21 +287,35 @@ xray_agent_nginx_print_proxy_protocol_preflight() {
     fi
 }
 
+xray_agent_nginx_listener_master() {
+    local listeners="$1" master row
+    [[ -n "$listeners" ]] && systemctl is-active --quiet nginx.service || return 1
+    master="$(systemctl show -p MainPID --value nginx.service)" || return 1
+    [[ "$master" =~ ^[1-9][0-9]*$ ]] || return 1
+    while IFS= read -r row; do
+        [[ "$row" == *"pid=$master,"* ]] || return 1
+    done <<<"$listeners"
+    printf '%s\n' "$master"
+}
+
 xray_agent_nginx_confirm_frontdoor_takeover() {
-    local port443_owner
-    port443_owner="$(xray_agent_port_owner TCP 443 2>/dev/null || printf '未检测')"
-    case "${port443_owner}" in
-        空闲 | nginx/* | xray/* | 未检测*)
-            return 0
-            ;;
-    esac
-    echoContent red " ---> TCP/443 当前由 ${port443_owner} 占用，不适合由脚本直接接管。"
-    echoContent yellow " ---> 请先把现有网站迁移到本机后端地址后注册，或为 Xray 选择非 443 后端端口。"
-    return 1
+    local listeners
+    while true; do
+        if listeners="$(ss -H -lntp 'sport = :443')"; then
+            [[ -n "$listeners" ]] || return 0
+            if xray_agent_nginx_owned "${nginxConfigPath}alone.stream" &&
+                xray_agent_nginx_listener_master "$listeners" >/dev/null; then
+                xray_agent_nginx_test_config
+                return
+            fi
+        fi
+        echoContent yellow " ---> 无法确认 TCP/443 空闲或归本项目前置管理。已有网站需先迁移到后端，脚本不会停站。"
+        xray_agent_prompt_port_retry 443 || return 1
+    done
 }
 
 xray_agent_nginx_frontdoor_prompt_default() {
-    if [[ "$(xray_agent_nginx_resolved_proxy_protocol_json | jq -r '.recommended')" == "on" ]]; then
+    if xray_agent_tcp_port_free 443 && [[ "$(xray_agent_nginx_resolved_proxy_protocol_json | jq -r '.recommended')" == "on" ]]; then
         printf 'y\n'
     else
         printf 'n\n'

@@ -9,7 +9,7 @@
 
 实机信息只使用“节点 A / 节点 B”表示，不记录公网 IP、登录凭据、WARP 密钥或账户信息。
 
-目标方案及当前实施状态见 [IPv4/IPv6 与 WARP 四出口架构方案](network-egress-design.md)。当前使用方式见 [网络与路由](network-routing.md)。
+目标方案及当前实施状态见 [IPv4/IPv6 与 WARP 四出口架构方案](network-egress-design.md)。当前使用方式见 [网络与路由](reference/REF-004-network-routing.md)。
 
 ## 1. 用户目标
 

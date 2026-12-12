@@ -12,7 +12,8 @@
       "streamSettings": {
         "network": "xhttp",
         "xhttpSettings": {
-          "path": "${XRAY_XHTTP_PATH}"
+          "path": "${XRAY_XHTTP_PATH}",
+          "mode": ${XRAY_XHTTP_MODE_JSON}
         },
         "sockopt": ${XRAY_SOCKOPT_JSON}
       },

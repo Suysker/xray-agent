@@ -18,48 +18,45 @@ xray_agent_network_policy_ip() {
 xray_agent_network_policy_current_json() {
     local state_path
     state_path="$(xray_agent_network_policy_state_path)"
-    if [[ -r "${state_path}" ]] && jq -e '.schemaVersion == 1 and (.rules | type == "array")' "${state_path}" >/dev/null 2>&1; then
-        jq -c . "${state_path}"
-    else
+    if [[ ! -e "${state_path}" && ! -L "${state_path}" ]]; then
         jq -nc '{schemaVersion:1,rules:[]}'
+        return
     fi
+    [[ -f "${state_path}" && ! -L "${state_path}" ]] || return 1
+    jq -sce '
+      select(length == 1) | .[0]
+      | select(.schemaVersion == 1 and (.rules | type == "array")
+          and (.rules | length == (unique_by(.family) | length))
+          and all(.rules[];
+            .table == "main" and (.priority | type == "number")
+            and ((.family == 4 and (.source | endswith("/32"))) or
+                 (.family == 6 and (.source | endswith("/128"))))))
+    ' "${state_path}" || {
+        echoContent red " ---> 无法读取网络规则所有权清单 ${state_path}，未修改系统规则" >&2
+        return 1
+    }
 }
 
-xray_agent_network_policy_rule_line() {
-    local family="$1"
-    local priority="$2"
-    xray_agent_network_policy_ip -"${family}" rule show 2>/dev/null | awk -v priority="${priority}:" '$1 == priority {print; exit}'
-}
-
-xray_agent_network_policy_rule_matches() {
-    local family="$1"
-    local priority="$2"
-    local source_cidr="$3"
-    local line
-    line="$(xray_agent_network_policy_rule_line "${family}" "${priority}")"
-    [[ -n "${line}" && " ${line} " == *" from ${source_cidr} "* && " ${line} " == *" lookup main "* ]]
-}
-
-xray_agent_network_policy_apply_rule() {
-    local family="$1"
-    local priority="$2"
-    local source_cidr="$3"
-    local existing_line
-    existing_line="$(xray_agent_network_policy_rule_line "${family}" "${priority}")"
-    if [[ -n "${existing_line}" ]]; then
-        xray_agent_network_policy_rule_matches "${family}" "${priority}" "${source_cidr}"
-        return $?
+xray_agent_network_policy_change_rule() {
+    local operation="$1" family="$2" priority="$3" source_cidr="$4"
+    local lines matching inverse=del
+    lines="$(xray_agent_network_policy_ip -"${family}" rule show)" || return 1
+    matching="$(awk -v priority="${priority}:" '$1 == priority {$1=$1; print}' <<<"${lines}")" || return 1
+    if [[ -n "${matching}" ]]; then
+        if [[ "${operation}" == add ]] ||
+            [[ "${matching}" != "${priority}: from ${source_cidr} lookup main" &&
+               "${matching}" != "${priority}: from ${source_cidr%/*} lookup main" ]]; then
+            echoContent red " ---> IPv${family} 优先级 ${priority} 已被其他规则占用" >&2
+            return 1
+        fi
+        [[ "${operation}" == keep ]] && return 0
+        inverse=add
+    else
+        [[ "${operation}" == del ]] && return 0
+        operation=add
     fi
-    xray_agent_network_policy_ip -"${family}" rule add priority "${priority}" from "${source_cidr}" lookup main
-}
-
-xray_agent_network_policy_remove_rule() {
-    local family="$1"
-    local priority="$2"
-    local source_cidr="$3"
-    if xray_agent_network_policy_rule_matches "${family}" "${priority}" "${source_cidr}"; then
-        xray_agent_network_policy_ip -"${family}" rule del priority "${priority}" from "${source_cidr}" lookup main
-    fi
+    xray_agent_network_policy_ip -"${family}" rule "${operation}" priority "${priority}" from "${source_cidr}" lookup main || return 1
+    printf '%s\t%s\t%s\t%s\n' "${inverse}" "${family}" "${priority}" "${source_cidr}"
 }
 
 xray_agent_network_policy_desired_json() {
@@ -82,58 +79,44 @@ xray_agent_network_policy_write_state() {
     local state_json="$1"
     local state_path temp_path
     state_path="$(xray_agent_network_policy_state_path)"
-    mkdir -p "$(dirname "${state_path}")"
-    temp_path="${state_path}.tmp"
-    printf '%s\n' "${state_json}" | jq . >"${temp_path}" || {
+    mkdir -p "${state_path%/*}" || return 1
+    temp_path="$(mktemp "${state_path}.XXXXXX")" || return 1
+    if ! jq . <<<"${state_json}" >"${temp_path}" || ! mv -fT -- "${temp_path}" "${state_path}"; then
         rm -f -- "${temp_path}"
         return 1
-    }
-    mv "${temp_path}" "${state_path}"
+    fi
 }
 
 xray_agent_network_policy_reconcile_json() {
     local desired_json="$1"
-    local current_json row family priority source existing_line newly_added_json='[]'
+    local current_json changes operation family priority source inverse index failed=false
+    local -a undo=()
     current_json="$(xray_agent_network_policy_current_json)" || return 1
+    changes="$(jq -nr --argjson old "${current_json}" --argjson new "${desired_json}" '
+      (($old.rules - $new.rules)[] | ["del", .family, .priority, .source]),
+      ($new.rules[] | . as $rule |
+        [(if $old.rules | index($rule) then "keep" else "add" end), .family, .priority, .source])
+      | @tsv
+    ')" || return 1
 
-    while IFS= read -r row; do
-        family="$(jq -r '.family' <<<"${row}")"
-        priority="$(jq -r '.priority' <<<"${row}")"
-        source="$(jq -r '.source' <<<"${row}")"
-        if jq -e --argjson rule "${row}" 'any(.rules[]; . == $rule)' <<<"${current_json}" >/dev/null; then
-            if ! xray_agent_network_policy_apply_rule "${family}" "${priority}" "${source}"; then
-                while IFS= read -r row; do
-                    xray_agent_network_policy_remove_rule "$(jq -r '.family' <<<"${row}")" "$(jq -r '.priority' <<<"${row}")" "$(jq -r '.source' <<<"${row}")" || true
-                done < <(jq -c '.[]' <<<"${newly_added_json}")
-                return 1
-            fi
-            continue
+    while IFS=$'\t' read -r operation family priority source; do
+        [[ -n "${operation}" ]] || continue
+        if ! inverse="$(xray_agent_network_policy_change_rule "${operation}" "${family}" "${priority}" "${source}")"; then
+            failed=true
+            break
         fi
-        existing_line="$(xray_agent_network_policy_rule_line "${family}" "${priority}")"
-        if [[ -n "${existing_line}" ]] || ! xray_agent_network_policy_apply_rule "${family}" "${priority}" "${source}"; then
-            while IFS= read -r row; do
-                xray_agent_network_policy_remove_rule "$(jq -r '.family' <<<"${row}")" "$(jq -r '.priority' <<<"${row}")" "$(jq -r '.source' <<<"${row}")" || true
-            done < <(jq -c '.[]' <<<"${newly_added_json}")
-            return 1
+        [[ -z "${inverse}" ]] || undo+=("${inverse}")
+    done <<<"${changes}"
+    if [[ "${failed}" == false ]] && xray_agent_network_policy_write_state "${desired_json}"; then
+        return 0
+    fi
+    for ((index=${#undo[@]} - 1; index >= 0; index--)); do
+        IFS=$'\t' read -r operation family priority source <<<"${undo[index]}"
+        if ! xray_agent_network_policy_change_rule "${operation}" "${family}" "${priority}" "${source}" >/dev/null; then
+            echoContent red " ---> 恢复 IPv${family} 优先级 ${priority} 的系统规则失败" >&2
         fi
-        newly_added_json="$(jq -nc --argjson rules "${newly_added_json}" --argjson rule "${row}" '$rules + [$rule]')" || return 1
-    done < <(jq -c '.rules[]' <<<"${desired_json}")
-
-    while IFS= read -r row; do
-        if ! jq -e --argjson rule "${row}" 'any(.rules[]; . == $rule)' <<<"${desired_json}" >/dev/null; then
-            family="$(jq -r '.family' <<<"${row}")"
-            priority="$(jq -r '.priority' <<<"${row}")"
-            source="$(jq -r '.source' <<<"${row}")"
-            if ! xray_agent_network_policy_remove_rule "${family}" "${priority}" "${source}"; then
-                while IFS= read -r row; do
-                    xray_agent_network_policy_remove_rule "$(jq -r '.family' <<<"${row}")" "$(jq -r '.priority' <<<"${row}")" "$(jq -r '.source' <<<"${row}")" || true
-                done < <(jq -c '.[]' <<<"${newly_added_json}")
-                return 1
-            fi
-        fi
-    done < <(jq -c '.rules[]' <<<"${current_json}")
-
-    xray_agent_network_policy_write_state "${desired_json}"
+    done
+    return 1
 }
 
 xray_agent_network_policy_reconcile_egress_policy() {

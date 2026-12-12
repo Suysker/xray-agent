@@ -11,15 +11,12 @@
       },
       "streamSettings": {
         "network": "hysteria",
+        "sockopt": ${XRAY_SOCKOPT_JSON},
         "security": "tls",
         "tlsSettings": {
           "alpn": ["h3"],
           "minVersion": "1.3",
-          "certificates": [{
-            "ocspStapling": 3600,
-            "certificateFile": "/etc/xray-agent/tls/${XRAY_TLS_DOMAIN}.crt",
-            "keyFile": "/etc/xray-agent/tls/${XRAY_TLS_DOMAIN}.key"
-          }]${XRAY_TLS_ECH_SERVER_KEYS_JSON_ENTRY}
+          "certificates": [${XRAY_TLS_CERTIFICATE_JSON}]${XRAY_TLS_ECH_SERVER_KEYS_JSON_ENTRY}
         },
         "hysteriaSettings": {
           "version": 2,

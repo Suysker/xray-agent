@@ -12,10 +12,6 @@ XRAY_AGENT_PROJECT_BRANCH="${XRAY_AGENT_PROJECT_BRANCH:-master}"
 XRAY_AGENT_PROJECT_RAW_INSTALL_URL="${XRAY_AGENT_PROJECT_RAW_INSTALL_URL:-https://raw.githubusercontent.com/Suysker/xray-agent/${XRAY_AGENT_PROJECT_BRANCH}/install.sh}"
 XRAY_AGENT_PROJECT_ARCHIVE_URL="${XRAY_AGENT_PROJECT_ARCHIVE_URL:-${XRAY_AGENT_PROJECT_REPO}/archive/refs/heads/${XRAY_AGENT_PROJECT_BRANCH}.tar.gz}"
 
-xray_agent_project_root() {
-    printf '%s\n' "${XRAY_AGENT_PROJECT_ROOT}"
-}
-
 xray_agent_color_code() {
     case "$1" in
         red) printf '31' ;;
@@ -46,12 +42,6 @@ xray_agent_blank() {
 
 echoContent() {
     xray_agent_println "$1" "${2:-}"
-}
-
-xray_agent_log() {
-    local color="${1:-white}"
-    local message="$2"
-    echoContent "${color}" "${message}"
 }
 
 xray_agent_normalize_yes_no_prompt() {
@@ -86,10 +76,6 @@ xray_agent_prompt_yes_no() {
     done
 }
 
-xray_agent_confirm() {
-    xray_agent_prompt_yes_no "$@"
-}
-
 xray_agent_confirm_action() {
     local prompt="$1"
     local default_value="${2:-y}"
@@ -105,15 +91,8 @@ xray_agent_confirm_danger() {
 }
 
 xray_agent_error() {
-    echoContent red "$1"
-    exit 0
-}
-
-xray_agent_trim_quotes() {
-    local value="$1"
-    value="${value%\"}"
-    value="${value#\"}"
-    echo "${value}"
+    echoContent red "$1" >&2
+    exit 1
 }
 
 xray_agent_urlencode() {
@@ -147,35 +126,6 @@ xray_agent_uri_authority_host() {
     printf '%s\n' "${host}"
 }
 
-xray_agent_ensure_dir() {
-    mkdir -p "$1"
-}
-
-xray_agent_command_exists() {
-    command -v "$1" >/dev/null 2>&1
-}
-
-xray_agent_download_file() {
-    local url="$1"
-    local output_path="$2"
-    if xray_agent_command_exists curl; then
-        curl -fsSL "${url}" -o "${output_path}"
-    elif xray_agent_command_exists wget; then
-        wget -q -O "${output_path}" "${url}"
-    else
-        echoContent red "curl or wget is required"
-        return 1
-    fi
-}
-
-xray_agent_safe_remove() {
-    local target_path
-    for target_path in "$@"; do
-        [[ -n "${target_path}" && "${target_path}" != "/" ]] || continue
-        rm -rf -- "${target_path}"
-    done
-}
-
 xray_agent_json_write() {
     local target_path="$1"
     local json_content="$2"
@@ -191,48 +141,22 @@ xray_agent_json_update_file() {
     jq "$@" "${jq_filter}" "${target_path}" >"${temp_path}" && mv "${temp_path}" "${target_path}"
 }
 
-xray_agent_json_query() {
-    local target_path="$1"
-    local jq_filter="$2"
-    local default_value="${3:-}"
-    if [[ ! -f "${target_path}" ]]; then
-        printf '%s\n' "${default_value}"
-        return 0
-    fi
-    jq -r "${jq_filter}" "${target_path}" 2>/dev/null | head -1
-}
-
 xray_agent_json_string() {
     jq -Rn --arg value "$1" '$value' | tr -d '\r'
 }
 
-xray_agent_render_template() {
-    local template_path="$1"
-    local output_path="$2"
-    local template_content
-    template_content=$(cat "${template_path}")
-    eval "cat <<__XRAY_AGENT_TEMPLATE__
-${template_content}
-__XRAY_AGENT_TEMPLATE__" >"${output_path}"
-}
-
 xray_agent_render_template_stdout() {
-    local template_path="$1"
     local template_content
-    template_content=$(cat "${template_path}")
+    template_content="$(cat -- "$1")" || return 1
     eval "cat <<__XRAY_AGENT_TEMPLATE__
 ${template_content}
 __XRAY_AGENT_TEMPLATE__"
 }
 
-xray_agent_render_json_template() {
-    xray_agent_render_template "$1" "$2"
-}
-
-xray_agent_apply_json_patch() {
-    local target_path="$1"
-    local jq_filter="$2"
-    xray_agent_json_update_file "${target_path}" "${jq_filter}"
+xray_agent_render_template() {
+    local content
+    content="$(xray_agent_render_template_stdout "$1")" || return 1
+    printf '%s\n' "$content" >"$2"
 }
 
 xray_agent_join_by() {
@@ -246,28 +170,22 @@ xray_agent_join_by() {
     done
 }
 
-xray_agent_validate_non_empty() {
-    [[ -n "$1" ]]
-}
-
 xray_agent_validate_port() {
-    [[ "$1" =~ ^[0-9]+$ ]] && (( "$1" >= 1 && "$1" <= 65535 ))
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
 xray_agent_validate_domain() {
     [[ "$1" =~ ^[A-Za-z0-9.-]+$ ]] && [[ "$1" == *.* ]]
 }
 
+XRAY_AGENT_UUID_PATTERN='^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
+
 xray_agent_validate_uuid() {
-    [[ "$1" =~ ^[0-9a-fA-F-]{36}$ ]]
+    [[ "$1" =~ ${XRAY_AGENT_UUID_PATTERN} ]]
 }
 
 xray_agent_validate_path_segment() {
     [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
-}
-
-xray_agent_validate_csv() {
-    [[ "$1" != *"  "* ]]
 }
 
 xray_agent_reuse_result() {
@@ -320,16 +238,26 @@ xray_agent_mask_secret() {
     fi
 }
 
-xray_agent_lock_path() {
-    echo "/tmp/xray-agent.lock"
+xray_agent_positive_integer() {
+    [[ "$1" =~ ^[1-9][0-9]*$ && "$1" == "$(( $1 ))" ]]
 }
 
-xray_agent_lock_acquire() {
-    exec 9>"$(xray_agent_lock_path)"
-    flock -n 9
+xray_agent_require_account_recovery_clear() {
+    local pending
+    for pending in "$1"/.{accounts,settings}.*; do
+        [[ -d "${pending}" ]] || continue
+        echoContent red " ---> 请先核对上次入站变更的恢复目录：${pending}" >&2
+        return 1
+    done
+    return 0
 }
 
-xray_agent_lock_release() {
-    flock -u 9 2>/dev/null || true
-    rm -f "$(xray_agent_lock_path)"
+xray_agent_runtime_lock() {
+    if [[ -z "${runtime_lock_fd:-}" ]]; then
+        exec {runtime_lock_fd}<"${XRAY_AGENT_ETC_DIR}" || return 1
+    fi
+    flock -n "$1" "${runtime_lock_fd}" || {
+        echoContent red " ---> 其他管理会话正在使用配置，请退出后重试" >&2
+        return 1
+    }
 }

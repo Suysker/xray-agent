@@ -34,11 +34,6 @@ xray_agent_egress_catalog_entry_json() {
         }'
 }
 
-xray_agent_egress_auto_available() {
-    declare -F xray_agent_xray_supports_safe_happy_eyeballs >/dev/null 2>&1 &&
-        xray_agent_xray_supports_safe_happy_eyeballs
-}
-
 xray_agent_egress_catalog_json() {
     local entries=()
     local available reason effective_default native_auto_available warp_auto_available system_auto_available network_json
@@ -75,27 +70,27 @@ xray_agent_egress_catalog_json() {
     entries+=("$(xray_agent_egress_catalog_entry_json warp-ipv6-out warp ipv6 "${warpInterface}" "$(xray_agent_csv_first "${warpIPv6CSV}")" "${available}" "${reason}" "${warpDefaultIPv6:-false}")")
 
     system_auto_available=false
-    if [[ "${routeIPv4}" == "true" && "${routeIPv6}" == "true" ]] && xray_agent_egress_auto_available; then
+    if [[ "${routeIPv4}" == "true" && "${routeIPv6}" == "true" ]]; then
         system_auto_available=true
     fi
     reason=
-    [[ "${system_auto_available}" == "true" ]] || reason="需要有效 IPv4/IPv6 默认路由和已支持的 TCP Happy Eyeballs"
+    [[ "${system_auto_available}" == "true" ]] || reason="需要有效 IPv4/IPv6 默认路由"
     entries+=("$(xray_agent_egress_catalog_entry_json system-auto-out system auto "" "" "${system_auto_available}" "${reason}" "${system_auto_available}")")
 
     native_auto_available=false
-    if [[ "${nativeHasIPv4}" == "true" && "${nativeHasIPv6}" == "true" && "${nativeRouteIPv4:-false}" == "true" && "${nativeRouteIPv6:-false}" == "true" && "${nativeIPv4Interface}" == "${nativeIPv6Interface}" ]] && xray_agent_egress_auto_available; then
+    if [[ "${nativeHasIPv4}" == "true" && "${nativeHasIPv6}" == "true" && "${nativeRouteIPv4:-false}" == "true" && "${nativeRouteIPv6:-false}" == "true" && "${nativeIPv4Interface}" == "${nativeIPv6Interface}" ]]; then
         native_auto_available=true
     fi
     reason=
-    [[ "${native_auto_available}" == "true" ]] || reason="需要同一原生接口具备 IPv4/IPv6 和已支持的 TCP Happy Eyeballs"
+    [[ "${native_auto_available}" == "true" ]] || reason="需要同一原生接口具备 IPv4/IPv6 出口"
     entries+=("$(xray_agent_egress_catalog_entry_json native-auto-out native auto "${nativeIPv4Interface}" "" "${native_auto_available}" "${reason}" false)")
 
     warp_auto_available=false
-    if [[ "${warpHasIPv4}" == "true" && "${warpHasIPv6}" == "true" && "${warpRouteIPv4:-false}" == "true" && "${warpRouteIPv6:-false}" == "true" ]] && xray_agent_egress_auto_available; then
+    if [[ "${warpHasIPv4}" == "true" && "${warpHasIPv6}" == "true" && "${warpRouteIPv4:-false}" == "true" && "${warpRouteIPv6:-false}" == "true" ]]; then
         warp_auto_available=true
     fi
     reason=
-    [[ "${warp_auto_available}" == "true" ]] || reason="需要同一 WARP 接口具备 IPv4/IPv6 和已支持的 TCP Happy Eyeballs"
+    [[ "${warp_auto_available}" == "true" ]] || reason="需要同一 WARP 接口具备 IPv4/IPv6 出口"
     entries+=("$(xray_agent_egress_catalog_entry_json warp-auto-out warp auto "${warpInterface}" "" "${warp_auto_available}" "${reason}" false)")
 
     printf '%s\n' "${entries[@]}" | jq -sc --argjson network "${network_json}" '{schemaVersion:1,network:$network,egresses:.}'
@@ -176,54 +171,6 @@ xray_agent_egress_effective_path_label() {
         '
 }
 
-xray_agent_egress_happy_eyeballs_json() {
-    local preference="$1"
-    local prioritize_ipv6=false
-    [[ "${preference}" == "ipv6" ]] && prioritize_ipv6=true
-    jq -nc \
-        --argjson prioritizeIPv6 "${prioritize_ipv6}" \
-        '{
-          tryDelayMs:250,
-          prioritizeIPv6:$prioritizeIPv6,
-          interleave:1,
-          maxConcurrentTry:4
-        }'
-}
-
-xray_agent_egress_freedom_settings_json() {
-    local family="$1"
-    local preference="${2:-ipv4}"
-    local network="${3:-tcp}"
-    local settings_json
-    case "${family}" in
-        ipv4)
-            jq -nc '{domainStrategy:"ForceIPv4"}'
-            ;;
-        ipv6)
-            jq -nc '{domainStrategy:"ForceIPv6"}'
-            ;;
-        auto)
-            settings_json='{"domainStrategy":"AsIs"}'
-            if [[ "${network}" == udp ]]; then
-                if [[ "${preference}" == ipv6 ]]; then
-                    settings_json='{"domainStrategy":"ForceIPv6v4"}'
-                else
-                    settings_json='{"domainStrategy":"ForceIPv4v6"}'
-                fi
-            fi
-            if declare -F xray_agent_xray_supports_freedom_final_rules >/dev/null 2>&1 &&
-                xray_agent_xray_supports_freedom_final_rules; then
-                jq -nc --argjson settings "${settings_json}" '$settings + {finalRules:[{action:"allow"}]}'
-            else
-                printf '%s\n' "${settings_json}"
-            fi
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
 xray_agent_egress_outbound_json() {
     local tag="$1"
     local family="$2"
@@ -231,39 +178,53 @@ xray_agent_egress_outbound_json() {
     local interface_name="${4:-}"
     local source_address="${5:-}"
     local network="${6:-tcp}"
-    local settings_json sockopt_json outbound_json happy_eyeballs_json
+    local strategy happy_eyeballs=false
 
     case "${preference}" in
         ipv4 | ipv6) ;;
         *) return 1 ;;
     esac
 
-    if [[ "${family}" == "auto" ]]; then
-        declare -F xray_agent_xray_supports_safe_happy_eyeballs >/dev/null 2>&1 || return 1
-        xray_agent_xray_supports_safe_happy_eyeballs || return 1
-    fi
+    case "${family}" in
+        ipv4) strategy=ForceIPv4 ;;
+        ipv6) strategy=ForceIPv6 ;;
+        auto)
+            case "${network}" in
+                tcp)
+                    strategy=UseIP
+                    happy_eyeballs=true
+                    ;;
+                udp)
+                    if [[ "${preference}" == ipv6 ]]; then
+                        strategy=ForceIPv6v4
+                    else
+                        strategy=ForceIPv4v6
+                    fi
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
 
-    settings_json="$(xray_agent_egress_freedom_settings_json "${family}" "${preference}" "${network}")" || return 1
-    sockopt_json='{}'
-    if [[ "${family}" == "auto" && "${network}" == tcp ]]; then
-        happy_eyeballs_json="$(xray_agent_egress_happy_eyeballs_json "${preference}")" || return 1
-        sockopt_json="$(jq -nc --argjson happyEyeballs "${happy_eyeballs_json}" '{domainStrategy:"UseIP",happyEyeballs:$happyEyeballs}')" || return 1
-    fi
-    if [[ -n "${interface_name}" ]]; then
-        sockopt_json="$(jq -nc --argjson sockopt "${sockopt_json}" --arg interface "${interface_name}" '$sockopt + {interface:$interface}')" || return 1
-    fi
-
-    outbound_json="$(jq -nc \
+    jq -nc \
         --arg tag "${tag}" \
-        --argjson settings "${settings_json}" \
-        '{protocol:"freedom",tag:$tag,settings:$settings}')" || return 1
-    if [[ "$(jq -r 'length' <<<"${sockopt_json}")" -gt 0 ]]; then
-        outbound_json="$(jq -nc --argjson outbound "${outbound_json}" --argjson sockopt "${sockopt_json}" '$outbound + {streamSettings:{sockopt:$sockopt}}')" || return 1
-    fi
-    if [[ -n "${source_address}" ]]; then
-        outbound_json="$(jq -nc --argjson outbound "${outbound_json}" --arg sendThrough "${source_address}" '$outbound + {sendThrough:$sendThrough}')" || return 1
-    fi
-    printf '%s\n' "${outbound_json}"
+        --arg preference "${preference}" \
+        --arg strategy "${strategy}" \
+        --argjson happyEyeballs "${happy_eyeballs}" \
+        --arg interface "${interface_name}" \
+        --arg sendThrough "${source_address}" '
+          {protocol:"freedom",tag:$tag,settings:{}}
+          | .streamSettings.sockopt.domainStrategy = $strategy
+          | if $happyEyeballs then
+              .streamSettings.sockopt.happyEyeballs = {
+                tryDelayMs:250, prioritizeIPv6:($preference == "ipv6"),
+                interleave:1, maxConcurrentTry:4
+              }
+            else . end
+          | if $interface != "" then .streamSettings.sockopt.interface = $interface else . end
+          | if $sendThrough != "" then .sendThrough = $sendThrough else . end
+        '
 }
 
 xray_agent_egress_blackhole_outbound_json() {

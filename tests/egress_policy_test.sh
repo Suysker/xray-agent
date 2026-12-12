@@ -8,12 +8,6 @@ trap 'rm -rf -- "${temp_dir}"' EXIT
 
 export XRAY_AGENT_PROJECT_ROOT="${repo_root}"
 export XRAY_AGENT_ETC_DIR="${temp_dir}/etc"
-test_xray_binary="${XRAY_AGENT_TEST_XRAY_BINARY:-}"
-if [[ -n "${test_xray_binary}" ]]; then
-    export XRAY_AGENT_SKIP_XRAY_CONFIG_TEST=false
-else
-    export XRAY_AGENT_SKIP_XRAY_CONFIG_TEST=true
-fi
 configPath="${temp_dir}/conf/"
 mkdir -p "${configPath}"
 
@@ -24,16 +18,9 @@ source "${repo_root}/lib/core.sh"
 source "${repo_root}/lib/egress.sh"
 source "${repo_root}/lib/routing.sh"
 
-if [[ -n "${test_xray_binary}" ]]; then
-    ctlPath="${test_xray_binary}"
-else
-    xray_agent_xray_supports_safe_happy_eyeballs() {
-        return 0
-    }
-
-    xray_agent_xray_supports_freedom_final_rules() {
-        return 0
-    }
+ctlPath="${XRAY_AGENT_TEST_XRAY_BINARY:-}"
+if [[ -z "${ctlPath}" ]]; then
+    xray_agent_staged_config_test() { :; }
 fi
 
 xray_agent_detect_network_capabilities() {
@@ -76,9 +63,15 @@ xray_agent_detect_network_capabilities() {
     fi
 }
 
-xray_agent_network_policy_reconcile_egress_policy() {
-    return 0
+policy_path="$(xray_agent_egress_policy_path)"
+ownership_path="$(xray_agent_network_policy_state_path)"
+
+policy_checksums() {
+    sha256sum "${configPath}"*.json "${policy_path}" "${ownership_path}"
 }
+
+xray_agent_egress_ensure_policy
+jq -e '.rules == []' "${policy_path}" >/dev/null
 
 default_policy="$(xray_agent_egress_default_policy_json)"
 xray_agent_egress_policy_validate_json "${default_policy}"
@@ -126,14 +119,79 @@ jq -e '
 ' "${configPath}09_routing.json" >/dev/null
 jq -e '.dns.queryStrategy == "UseIP"' "${configPath}11_dns.json" >/dev/null
 jq -e '.defaultPreference == "ipv6"' "$(xray_agent_egress_policy_path)" >/dev/null
-xray_agent_routing_policy_is_materialized "${policy}"
-jq '.routing.domainStrategy="AsIs"' "${configPath}09_routing.json" >"${configPath}09_routing.json.tmp"
-mv "${configPath}09_routing.json.tmp" "${configPath}09_routing.json"
-if xray_agent_routing_policy_is_materialized "${policy}"; then
+printf '%s\n' '{"dns":{"servers":["localhost"],"hosts":{"example.org":"203.0.114.20"},"queryStrategy":"UseIP"}}' | jq . >"${configPath}11_dns.json"
+before_checksum="$(policy_checksums)"
+documents="$(xray_agent_routing_documents_json "$(xray_agent_egress_policy_read)")"
+jq -e '.dns.dns.hosts["example.org"]=="203.0.114.20" and .policy.rules[0].id=="openai-warp"' <<<"${documents}" >/dev/null
+[[ "${before_checksum}" == "$(policy_checksums)" ]]
+jq '.outbounds |= map(select(.tag != "blackhole-out"))' "${configPath}10_outbounds.json" >"${temp_dir}/drift"
+mv "${temp_dir}/drift" "${configPath}10_outbounds.json"
+xray_agent_egress_policy_read >/dev/null
+[[ "${before_checksum}" != "$(policy_checksums)" ]]
+xray_agent_egress_ensure_policy
+[[ "${before_checksum}" == "$(policy_checksums)" ]]
+
+cp "${policy_path}" "${temp_dir}/original"
+for invalid in missing '' '{' '{}' "${policy} ${policy}" "$(jq '.rules = {}' <<<"${policy}")" "$(jq '.defaultPreference = false' <<<"${policy}")" "$(jq '.rules[0].match.bad=[]' <<<"${policy}")"; do
+    if [[ "${invalid}" == missing ]]; then
+        rm "${policy_path}"
+    else
+        printf '%s' "${invalid}" >"${policy_path}"
+    fi
+    before_checksum="$(sha256sum "${configPath}"*.json "${XRAY_AGENT_ETC_DIR}/state/"*.json)"
+    if xray_agent_egress_ensure_policy; then
+        printf 'unexpectedly reset policy: %s\n' "${invalid}" >&2
+        exit 1
+    fi
+    [[ "${before_checksum}" == "$(sha256sum "${configPath}"*.json "${XRAY_AGENT_ETC_DIR}/state/"*.json)" ]]
+done
+cp "${temp_dir}/original" "${policy_path}"
+cp "${configPath}11_dns.json" "${temp_dir}/dns"
+for invalid in '' '{' '{"dns":false}'; do
+    printf '%s' "${invalid}" >"${configPath}11_dns.json"
+    before_checksum="$(policy_checksums)"
+    if xray_agent_egress_ensure_policy; then
+        exit 1
+    fi
+    [[ "${before_checksum}" == "$(policy_checksums)" ]]
+done
+cp "${temp_dir}/dns" "${configPath}11_dns.json"
+partial_policy="$(jq 'del(.defaultPreference,.rules[0].preference)' <<<"${policy}")"
+xray_agent_routing_documents_json "${partial_policy}" | jq -e '
+  .policy.defaultPreference=="ipv4" and .policy.rules[0].preference=="ipv4" and .policy.rules[0].id=="openai-warp"
+' >/dev/null
+
+reloadCore() {
+    jq -r '.defaultPreference' "${policy_path}" >>"${temp_dir}/reloads"
+    [[ "$(wc -l <"${temp_dir}/reloads")" -gt 1 ]]
+}
+xray_agent_backup_create() { :; }
+systemctl() {
+    case "$1" in
+        is-active | show) printf 'active\n' ;;
+        reset-failed) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+before_checksum="$(policy_checksums)"
+if xray_agent_routing_apply_policy_json "${partial_policy}" egress-default-change; then
     exit 1
 fi
-xray_agent_egress_reconcile_current_policy
-xray_agent_routing_policy_is_materialized "${policy}"
+[[ "${before_checksum}" == "$(policy_checksums)" ]]
+[[ "$(cat "${temp_dir}/reloads")" == $'ipv4\nipv6' ]]
+xray_agent_routing_apply_policy_json "${partial_policy}" egress-default-change
+[[ "$(tail -n1 "${temp_dir}/reloads")" == ipv4 ]]
+jq -e '.dns.hosts["example.org"]=="203.0.114.20"' "${configPath}11_dns.json" >/dev/null
+if [[ -n "${ctlPath}" ]]; then
+    printf '{' >"${configPath}02_invalid.json"
+    before_checksum="$(policy_checksums)"
+    if xray_agent_routing_apply_policy_json "${policy}" egress-default-change; then
+        exit 1
+    fi
+    [[ "${before_checksum}" == "$(policy_checksums)" ]]
+    [[ "$(wc -l <"${temp_dir}/reloads")" == 3 ]]
+    rm "${configPath}02_invalid.json"
+fi
 
 before_checksum="$(sha256sum "${configPath}09_routing.json" "${configPath}10_outbounds.json" "$(xray_agent_egress_policy_path)")"
 invalid_policy="$(jq -c '.defaultUdpEgress="native-ipv6-out"' <<<"${policy}")"
@@ -153,8 +211,11 @@ jq -e '
   and all($rules[]; (has("domain") and has("ip")) | not)
 ' "${configPath}09_routing.json" >/dev/null
 jq -e '
-  any(.outbounds[]; .tag=="system-auto-udp-ipv6-first" and .settings.domainStrategy=="ForceIPv6v4" and (.streamSettings.sockopt.happyEyeballs==null))
-  and any(.outbounds[]; .tag=="warp-auto-udp-ipv4-first" and .settings.domainStrategy=="ForceIPv4v6" and .streamSettings.sockopt.interface=="warp-random")
+  def strategy: .streamSettings.sockopt.domainStrategy;
+  any(.outbounds[]; .tag=="system-auto-udp-ipv6-first" and strategy=="ForceIPv6v4" and (.streamSettings.sockopt.happyEyeballs==null))
+  and any(.outbounds[]; .tag=="warp-auto-udp-ipv4-first" and strategy=="ForceIPv4v6" and .streamSettings.sockopt.interface=="warp-random")
+  and any(.outbounds[]; .tag=="blackhole-out" and .protocol=="blackhole")
+  and all(.outbounds[] | select(.protocol=="freedom"); .settings == {} and (strategy | type=="string"))
 ' "${configPath}10_outbounds.json" >/dev/null
 
 selection_count=0
