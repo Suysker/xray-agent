@@ -4,6 +4,8 @@ if [[ -z "${XRAY_AGENT_PROJECT_ROOT:-}" ]]; then
     XRAY_AGENT_PROJECT_ROOT="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 fi
 
+XRAY_AGENT_ACME_CURVE=P-384
+
 xray_agent_cert_normalize_domain() {
     local raw_domain="$1"
     raw_domain="${raw_domain#http://}"
@@ -71,8 +73,22 @@ xray_agent_cert_inventory_domains() {
     } | sed '/^\*$/d;/^$/d' | sort -u
 }
 
+xray_agent_cert_public_keys() (
+    set -o pipefail
+    openssl crl2pkcs7 -nocrl -certfile "$1" |
+        openssl pkcs7 -print_certs -text -noout |
+        awk '
+            /^ *Public Key Algorithm:/ { keys[++count] = $NF }
+            /^ *NIST CURVE:/ { keys[count] = $NF }
+            END {
+                if (!count) exit 1
+                for (idx=1; idx<=count; idx++) printf "%s%s", (idx>1 ? " → " : ""), keys[idx]
+            }
+        '
+)
+
 xray_agent_cert_inventory() {
-    local cert_domain cert_file key_file days_left match_status acme_status has_cert=false
+    local cert_domain cert_file key_file days_left match_status acme_status keys has_cert=false
     echoContent skyBlue "-------------------------证书库存-----------------------------"
     while IFS= read -r cert_domain; do
         [[ -n "${cert_domain}" ]] || continue
@@ -93,6 +109,16 @@ xray_agent_cert_inventory() {
             acme_status=缺失
         fi
         echoContent yellow "${cert_domain}: 到期剩余=${days_left}天 文件=$([[ -f "${cert_file}" && -f "${key_file}" ]] && printf '完整' || printf '缺失') 私钥=${match_status} acme记录=${acme_status}"
+        if keys="$(xray_agent_cert_public_keys "$cert_file" 2>/dev/null)"; then
+            echoContent yellow "  文件公钥（叶证书 → 中间 CA）：$keys"
+            if [[ "$keys" == *P-256* ]]; then
+                if [[ "$acme_status" == 已托管 ]]; then
+                    echoContent yellow "  包含 P-256，请通过菜单 5 → 1 重新签发，确认签发链也已切换。"
+                else
+                    echoContent yellow "  包含 P-256，请联系原证书管理方重新签发。"
+                fi
+            fi
+        fi
     done < <(xray_agent_cert_inventory_domains)
     if [[ "${has_cert}" != "true" ]]; then
         echoContent yellow "暂无证书文件或 acme 记录"
@@ -276,7 +302,7 @@ xray_agent_cert_explain_failure() {
     fi
     echoContent skyBlue "-------------------------失败原因分析-----------------------------"
     if grep -qiE "validate email|Could not validate email" "${log_file}"; then
-        echoContent red "邮箱错误: 重新输入可用邮箱，ZeroSSL/HiCA 尤其需要有效邮箱。"
+        echoContent red "邮箱错误: 请重新输入有效邮箱。"
     elif grep -qiE "rate limit|too many certificates|too many failed authorizations" "${log_file}"; then
         echoContent red "CA 限流: 等待限流窗口恢复，或切换 CA/减少重复申请。"
     elif grep -qiE "TXT value|No TXT record|dns manual" "${log_file}"; then
@@ -317,49 +343,87 @@ xray_agent_cert_select_apply_method() {
     esac
 }
 
+xray_agent_acme_setting() {
+    awk -v key="$2=" -v quote="'" '
+        index($0,key)==1 {
+            if (seen++) exit 1
+            value=substr($0,length(key)+1)
+            if (substr(value,1,1)==quote && substr(value,length(value))==quote)
+                value=substr(value,2,length(value)-2)
+            print value
+        }
+    ' "$1"
+}
+
+xray_agent_acme_provider() {
+    local api
+    api="$(xray_agent_acme_setting "$1" Le_API)" || return 1
+    case "$api" in
+        https://acme-v02.api.letsencrypt.org/directory) echo letsencrypt ;;
+        https://acme.zerossl.com/v2/DV90) echo zerossl ;;
+        *) return 1 ;;
+    esac
+}
+
 xray_agent_cert_apply() {
-    local domain TLSDomain installSSLType=
+    local domain TLSDomain installSSLType= sslType= saved_method= method provider record
     local input_domain="$1"
     local want_wildcard="${2:-false}"
     xray_agent_cert_preflight "${input_domain}" "${want_wildcard}" || return 1
-    xray_agent_cert_select_apply_method || return 1
+    record="$(xray_agent_acme_record "$TLSDomain")"
+    if method="$(xray_agent_acme_method "$TLSDomain")" &&
+        provider="$(xray_agent_acme_provider "$record")" &&
+        xray_agent_prompt_yes_no "沿用 $provider 和原验证方式 ${method/#no/HTTP-01} 重新签发 $XRAY_AGENT_ACME_CURVE？" y; then
+        sslType="$provider"
+        saved_method="$method"
+        case "$method" in
+            no) installSSLType=3 ;;
+            dns) installSSLType=2 ;;
+            *) installSSLType=1 ;;
+        esac
+    else
+        xray_agent_cert_select_apply_method || return 1
+    fi
     echoContent yellow "即将申请/安装证书: ${TLSDomain}，方式: $([[ "${installSSLType}" == "3" ]] && printf 'HTTP-01' || printf 'DNS-01')"
     if ! xray_agent_prompt_yes_no "确认继续？" "y"; then
         echoContent yellow " ---> 已取消"
         return 0
     fi
-    installTLS 1 apply || return 1
+    installTLS 1 apply "$saved_method" || return 1
     installCronTLS 1
 }
 
 switchSSLType() {
+    local selectSSLType
     if [[ -z "${sslType}" ]]; then
         xray_agent_blank
         echoContent red "=============================================================="
-        echoContent yellow "1.letsencrypt[默认]"
-        echoContent yellow "2.zerossl"
-        echoContent yellow "3.HiCA"
+        echoContent yellow "1. Let's Encrypt [默认]"
+        echoContent yellow "2. ZeroSSL"
         echoContent red "=============================================================="
         read -r -p "请选择[回车]使用默认:" selectSSLType || return 1
         case ${selectSSLType} in
-            2)
-                sslType="zerossl"
-                ;;
-            3)
-                sslType="https://acme.hi.cn/directory"
-                ;;
-            *)
-                sslType="letsencrypt"
-                ;;
+            ""|1) sslType=letsencrypt ;;
+            2) sslType=zerossl ;;
+            *) echoContent red " ---> 无效的证书机构选项"; return 1 ;;
         esac
     fi
 }
 
 acmeInstallSSL() (
-    local dnsType selectDNS sslEmail token result kid hmac log offset value answers
-    local -a names=(-d "${TLSDomain}") options=(-k ec-256 --server "${sslType}" --force)
+    local dnsType selectDNS sslEmail token result kid hmac log offset value answers record alt
+    local -a names=(-d "${TLSDomain}") options=(-k "ec-${XRAY_AGENT_ACME_CURVE#P-}" --server "${sslType}")
     local -a manual=(--yes-I-know-dns-manual-mode-enough-go-ahead-please)
-    if [[ "${sslType}" != letsencrypt ]] && ! grep -q '^ACCOUNT_EMAIL=' "${HOME}/.acme.sh/account.conf" 2>/dev/null; then
+    record="$(xray_agent_acme_record "$TLSDomain")"
+    if [[ -f "$record" ]]; then
+        alt="$(xray_agent_acme_setting "$record" Le_Alt)" || return 1
+        if [[ -n "$alt" && "$alt" != no ]] && [[ "$want_wildcard" != true || "$alt" != "*.$TLSDomain" ]]; then
+            echoContent red " ---> 原记录包含其他域名，不能缩减域名范围。请保留通配域名或由原管理方处理。" >&2
+            return 1
+        fi
+        options+=(--force)
+    fi
+    if [[ "${sslType}" != letsencrypt && -z "${saved_method:-}" ]] && ! grep -q '^ACCOUNT_EMAIL=' "${HOME}/.acme.sh/account.conf" 2>/dev/null; then
         read -r -p "请输入邮箱地址:" sslEmail || return 1
         [[ "${sslEmail}" == ?*@?* ]] || return 1
         options+=(--accountemail "${sslEmail}")
@@ -370,29 +434,33 @@ acmeInstallSSL() (
     fi
     case "${installSSLType}" in
         1)
-            echoContent yellow "1.Cloudflare [默认]  2.DNSPod  3.Aliyun  4.其他"
-            read -r -p "请选择DNS服务商 [默认: 1]：" selectDNS || return 1
-            case "${selectDNS:-1}" in
-                1)
-                    read -rs -p "请输入Cloudflare API Token:" CF_Token || return 1
-                    export CF_Token
-                    dnsType=dns_cf ;;
-                2)
-                    read -rs -p "请输入DNSPod API Key:" DP_Key || return 1
-                    read -r -p "请输入DNSPod API ID:" DP_Id || return 1
-                    export DP_Key DP_Id
-                    dnsType=dns_dp ;;
-                3)
-                    read -rs -p "请输入Aliyun API Key:" Ali_Key || return 1
-                    read -rs -p "请输入Aliyun Secret:" Ali_Secret || return 1
-                    export Ali_Key Ali_Secret
-                    dnsType=dns_ali ;;
-                4)
-                    read -r -p "请输入DNS服务商:" dnsType || return 1
-                    [[ "${dnsType}" =~ ^dns_[A-Za-z0-9_]+$ ]] || return 1 ;;
-                *) return 1 ;;
-            esac
-            if [[ "${sslType}" == zerossl ]]; then
+            if [[ "${saved_method:-}" == dns_* ]]; then
+                dnsType="$saved_method"
+            else
+                echoContent yellow "1.Cloudflare [默认]  2.DNSPod  3.Aliyun  4.其他"
+                read -r -p "请选择DNS服务商 [默认: 1]：" selectDNS || return 1
+                case "${selectDNS:-1}" in
+                    1)
+                        read -rs -p "请输入Cloudflare API Token:" CF_Token || return 1
+                        export CF_Token
+                        dnsType=dns_cf ;;
+                    2)
+                        read -rs -p "请输入DNSPod API Key:" DP_Key || return 1
+                        read -r -p "请输入DNSPod API ID:" DP_Id || return 1
+                        export DP_Key DP_Id
+                        dnsType=dns_dp ;;
+                    3)
+                        read -rs -p "请输入Aliyun API Key:" Ali_Key || return 1
+                        read -rs -p "请输入Aliyun Secret:" Ali_Secret || return 1
+                        export Ali_Key Ali_Secret
+                        dnsType=dns_ali ;;
+                    4)
+                        read -r -p "请输入DNS服务商:" dnsType || return 1
+                        [[ "${dnsType}" =~ ^dns_[A-Za-z0-9_]+$ ]] || return 1 ;;
+                    *) return 1 ;;
+                esac
+            fi
+            if [[ "${sslType}" == zerossl && -z "${saved_method:-}" ]]; then
                 read -rs -p "请输入ZeroSSL后台控制面板拿到的API Key:" token || return 1
                 result="$(curl -fsS -X POST "https://api.zerossl.com/acme/eab-credentials?access_key=${token}")" || return 1
                 kid="$(jq -er .eab_kid <<<"${result}")" || return 1
@@ -553,9 +621,20 @@ xray_agent_cert_in_use() {
 
 xray_agent_cert_publish() (
     local candidate="$1" live="${XRAY_AGENT_TLS_DIR}/${TLSDomain}" host="$2"
-    local stage suffix primary state=inactive switched=false restarting=false failed=false
+    local stage suffix primary keys alt state=inactive switched=false restarting=false failed=false
     if ! xray_agent_cert_pair_valid "${candidate}" "${host}" acme; then
         echoContent red " ---> 候选证书无效，请检查有效期、域名、完整证书链和私钥: ${host}" >&2
+        return 1
+    fi
+    keys="$(xray_agent_cert_public_keys "$candidate.crt")" || return 1
+    if [[ "${keys%% *}" != "$XRAY_AGENT_ACME_CURVE" || "$keys" == *P-256* ]]; then
+        echoContent red " ---> 候选公钥链：$keys。需要 $XRAY_AGENT_ACME_CURVE 叶证书且链中不能含 P-256，请通过菜单 5 → 1 重新签发。" >&2
+        return 1
+    fi
+    alt="$(xray_agent_acme_setting "$(xray_agent_acme_record "$TLSDomain")" Le_Alt)" || return 1
+    if [[ "${want_wildcard:-}" == true || "$alt" == "*.$TLSDomain" ]] &&
+        ! xray_agent_cert_trusted "$candidate.crt" "*.$TLSDomain"; then
+        echoContent red " ---> 新证书未覆盖通配域名: *.$TLSDomain" >&2
         return 1
     fi
     if xray_agent_cert_in_use "${live}"; then
@@ -657,7 +736,7 @@ xray_agent_acme_run() (
 )
 
 xray_agent_acme_http() (
-    local owner choice master record
+    local owner choice master
     while true; do
         owner="$(xray_agent_port_owner TCP 80)" || return 1
         if [[ "$owner" == 空闲 ]]; then
@@ -682,12 +761,7 @@ xray_agent_acme_http() (
                 xray_agent_acme_pause_nginx "$master" "$@"
                 return ;;
             3)
-                record="$(xray_agent_acme_record "$TLSDomain")"
-                if [[ "$1" == --renew ]] && ! awk -F= '/^Le_Alt=/ && $2 !~ /^(\047(no)?\047|no)?$/ {exit 1}' "$record"; then
-                    echoContent red " ---> 原记录包含其他域名，不能按单域名重新签发。" >&2
-                    return 1
-                fi
-                local installSSLType=1 want_wildcard=false sslType="${sslType:-}"
+                local installSSLType=1 want_wildcard=false sslType="${sslType:-}" saved_method=
                 switchSSLType || return 1
                 acmeInstallSSL || return 1
                 return 0 ;;
@@ -755,9 +829,16 @@ xray_agent_cert_obtain() (
     rm -f -- "${candidate}.crt" "${candidate}.key" || return 1
     trap 'rm -f -- "${candidate}.crt" "${candidate}.key"' EXIT
     if [[ "${action}" == issue ]]; then
+        if [[ "$installSSLType" == 2 && -f "$record" ]]; then
+            xray_agent_acme_export "$candidate" || return 1
+        fi
         acmeInstallSSL || return 1
     else
         [[ -f "${record}" ]] || return 1
+        if ! xray_agent_acme_provider "$record" >/dev/null; then
+            echoContent red " ---> 原签发机构不受支持，请用菜单 5 → 1 选择签发机构重新签发。" >&2
+            return 1
+        fi
         xray_agent_acme_export "${candidate}" || return 1
         if [[ "${action}" == renew ]] &&
             openssl x509 -in "${candidate}.crt" -noout -checkend 1209600 >/dev/null 2>&1; then
@@ -783,7 +864,7 @@ xray_agent_cert_obtain() (
 )
 
 installTLS() {
-    local host="${domain}" name candidate
+    local host="${domain}" name candidate saved_method="${3:-}"
     local -a names=("${host}" "${TLSDomain:-}")
     if [[ "${2:-}" != hysteria2 ]]; then
         names+=("${host#*.}")

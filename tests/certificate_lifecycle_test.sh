@@ -29,18 +29,27 @@ printf 'server_name %s;\n' "${domain}" >"${nginxConfigPath}alone.conf"
 events="${work}/events"
 live="${XRAY_AGENT_TLS_DIR}/${domain}"
 record="${HOME}/.acme.sh/${domain}_ecc"
-openssl req -new -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 100 \
+openssl req -new -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -days 100 \
     -subj /CN=TestCA -keyout "${work}/ca.key" -out "${SSL_CERT_FILE}" 2>/dev/null
+openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -subj /CN=Intermediate \
+    -keyout "$work/intermediate.key" -out "$work/req" 2>/dev/null
+openssl x509 -req -in "$work/req" -CA "$SSL_CERT_FILE" -CAkey "$work/ca.key" -CAcreateserial \
+    -extfile <(echo 'basicConstraints=critical,CA:TRUE') -days 90 -out "$work/intermediate.crt" 2>/dev/null
 leaf() {
     local name="$1" hostname="$2" days="$3"
-    openssl req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -subj "/CN=${hostname}" \
+    openssl req -new -nodes -newkey ec -pkeyopt "ec_paramgen_curve:${4:-prime256v1}" -subj "/CN=${hostname}" \
         -keyout "${work}/${name}.key" -out "${work}/req" 2>/dev/null
-    openssl x509 -req -in "${work}/req" -CA "${SSL_CERT_FILE}" -CAkey "${work}/ca.key" -CAcreateserial \
-        -extfile <(echo "subjectAltName=DNS:${hostname}") -days "${days}" -out "${work}/${name}.crt" 2>/dev/null
+    local issuer="${5:-ca}"
+    openssl x509 -req -in "${work}/req" -CA "$work/$issuer.crt" -CAkey "$work/$issuer.key" -CAcreateserial \
+        -extfile <(echo "subjectAltName=DNS:${hostname}${6:-}") -days "${days}" -out "${work}/${name}.crt" 2>/dev/null
 }
 leaf soon "${domain}" 5
 leaf valid "${domain}" 20
-leaf next "${domain}" 45
+leaf next "${domain}" 45 secp384r1
+leaf mixed "$domain" 45 secp384r1 intermediate
+cat "$work/intermediate.crt" >>"$work/mixed.crt"
+openssl verify -untrusted "$work/mixed.crt" "$work/mixed.crt" >/dev/null
+leaf multi "$domain" 45 secp384r1 ca ",DNS:*.$domain"
 leaf wrong other.example.org 50
 leaf wildcard '*.example.org' 35
 leaf udp udp.example.org 30
@@ -88,7 +97,9 @@ while (( $# )); do
     case "$1" in
         --fullchain-file|--fullchainpath) chain="$2"; shift ;;
         --key-file|--keypath) key="$2"; shift ;;
-        -d) name="$2"; shift ;;
+        -d)
+            if [[ -n "${name:-}" ]]; then alt="$2"; else name="$2"; fi
+            shift ;;
     esac
     shift
 done
@@ -101,26 +112,38 @@ case "${action}" in
         printf "Le_RealKeyPath='%s'\nLe_RealFullChainPath='%s'\n" "$key" "$chain" >>"${record}/${name}.conf"
         printf '%s\n' "${chain}" >"${work}/saved" ;;
     --issue|--renew)
+        if [[ "$fault" == txt && "$action" == --issue ]]; then
+            echo "TXT value: 'verification'"
+            exit 1
+        fi
         if [[ "$fault" == renewdnsfail ]]; then exit 2; fi
         if [[ "$fault" == pausefail ]]; then exit 1; fi
         if [[ "$fault" == interrupt ]]; then kill -TERM "$PPID"; exit 1; fi
         if [[ "${action}" == --renew && ! -f "${work}/saved" ]]; then echo overwrite >"${live}.crt"; fi
+        if [[ "$fault" == txt ]]; then exit 1; fi
         [[ "${fault}" != ca ]] || exit 1
         mkdir -p "${record}"
         source=next
+        [[ "$fault" != oldleaf ]] || source=valid
+        [[ "$fault" != oldchain ]] || source=mixed
+        [[ "$fault" != migrate ]] || source=multi
         [[ "${fault}" != san ]] || source=wrong
         [[ "${fault}" != trust ]] || source=untrusted
         cp "${work}/${source}.crt" "${record}/fullchain.cer"
         cp "${record}/fullchain.cer" "${record}/${name}.cer"
         [[ "${fault}" != key ]] || source=soon
         cp "${work}/${source}.key" "${record}/${name}.key"
-        if [[ "$action" == --issue ]]; then echo "Le_Webroot='dns_cf'" >"${record}/${name}.conf"; fi ;;
+        if [[ "$action" == --issue ]]; then
+            printf "Le_Webroot='dns_cf'\nLe_Alt='%s'\nLe_API='https://acme-v02.api.letsencrypt.org/directory'\n" \
+                "${alt:-no}" >"${record}/${name}.conf"
+        fi ;;
     *) exit 2 ;;
 esac
 ACME
 chmod +x "${HOME}/.acme.sh/acme.sh"
 managed_record() {
     printf "Le_Webroot='%s'\nLe_RealKeyPath='%s.key'\nLe_RealFullChainPath='%s.crt'\n" "$1" "$live" "$live" >"$record/$domain.conf"
+    printf "Le_API='%s'\n" "${2:-https://acme-v02.api.letsencrypt.org/directory}" >>"$record/$domain.conf"
 }
 scenario() (
     export fault="$1"
@@ -132,6 +155,79 @@ scenario() (
     cp "${live}.key" "${record}/${domain}.key"
     managed_record dns_cf
     case "${fault}" in
+        providers)
+            sslType=
+            if switchSSLType <<<3; then exit 1; fi
+            [[ -z "$sslType" ]]
+            switchSSLType <<<""
+            [[ "$sslType" == letsencrypt ]]
+            sslType=
+            switchSSLType <<<2
+            [[ "$sslType" == zerossl ]] ;;
+        inventory)
+            xray_agent_cert_inventory >"$work/inventory"
+            grep -F 'P-256' "$work/inventory"
+            grep -F '重新签发' "$work/inventory"
+            pair mixed "$live"
+            xray_agent_cert_inventory >"$work/inventory"
+            grep -F 'P-384 → P-256' "$work/inventory"
+            grep -F '中间' "$work/inventory"
+            [[ ! -s "$events" ]] ;;
+        migrate)
+            touch "$XRAY_AGENT_ETC_DIR/install.sh" "$work/cron"
+            managed_record dns_ali https://acme.zerossl.com/v2/DV90
+            printf "Le_Alt='*.%s'\n" "$domain" >>"$record/$domain.conf"
+            xray_agent_cert_resolved_records() { :; }
+            xray_agent_cert_apply "$domain" true <<<$'y\ny'
+            grep -F -- "--issue -d $domain -d *.$domain --dns dns_ali -k ec-384 --server zerossl --force" "$events"
+            cmp "$work/multi.crt" "$live.crt" ;;
+        retired)
+            managed_record dns_cf https://retired.example.org/directory
+            if renewalTLS all; then exit 1; fi
+            [[ ! -s "$events" ]]
+            cmp "$work/soon.crt" "$live.crt" ;;
+        txt)
+            managed_record dns
+            installSSLType=2 sslType=letsencrypt want_wildcard=false
+            dig() { echo '"verification"'; }
+            if installTLS 1 apply <<<y; then exit 1; fi
+            grep -F -- '--renew' "$events"
+            cmp "$work/soon.crt" "$live.crt"
+            cmp "$work/soon.key" "$live.key" ;;
+        missingwild)
+            installSSLType=1 sslType=letsencrypt want_wildcard=true
+            if installTLS 1 apply <<<$'1\nopaque-test-token'; then exit 1; fi
+            grep -F -- "-d *.$domain" "$events"
+            cmp "$work/soon.crt" "$live.crt"
+            if renewalTLS all </dev/null; then exit 1; fi
+            cmp "$work/soon.crt" "$live.crt" ;;
+        reissue|oldleaf|oldchain|losealt)
+            installSSLType=1 sslType=letsencrypt want_wildcard=false
+            if [[ "$fault" == losealt ]]; then
+                echo "Le_Alt='*.$domain'" >>"$record/$domain.conf"
+            fi
+            if installTLS 1 apply <<<$'1\nopaque-test-token'; then
+                [[ "$fault" == reissue ]]
+                cmp "$work/next.crt" "$live.crt"
+                cmp "$work/next.key" "$live.key"
+                grep -F -- "--issue -d $domain --dns dns_cf -k ec-384 --server letsencrypt --force" "$events"
+            else
+                [[ "$fault" != reissue ]]
+                cmp "$work/soon.crt" "$live.crt"
+                cmp "$work/soon.key" "$live.key"
+                if [[ "$fault" == losealt ]]; then
+                    [[ ! -s "$events" ]]
+                else
+                    grep -F -- '--issue' "$events"
+                    if grep -q restart "$events"; then exit 1; fi
+                fi
+            fi ;;
+        imported)
+            rm -rf -- "$record"
+            pair valid "$live"
+            installTLS 1 0 </dev/null
+            cmp "$work/valid.crt" "$live.crt"
+            [[ ! -s "$events" ]] ;;
         broken)
             : >"${live}.crt"; : >"${live}.key"
             [[ "$(set +o pipefail; xray_agent_cert_key_match_status "${live}.crt" "${live}.key")" != 匹配 ]] ;;
@@ -274,6 +370,8 @@ scenario() (
                 [[ "$(stat -c %a "${live}.key")" == 600 ]]
             fi
             grep -F -- '--standalone' "$events"
+            grep -F -- '-k ec-384 --server letsencrypt' "$events"
+            if grep -q -- '--force' "$events"; then exit 1; fi
             if grep -q nginx "$events"; then exit 1; fi ;;
         valid)
             pair valid "${live}"
@@ -317,6 +415,8 @@ scenario() (
             installTLS 1 0 <<<$'1\nopaque-test-token'
             cmp "${work}/next.crt" "${live}.crt"
             grep -F -- "--issue -d ${domain}" "${events}"
+            grep -F -- '-k ec-384 --server letsencrypt' "$events"
+            if grep -q -- '--force' "$events"; then exit 1; fi
             if grep -Eq 'nginx|\\*\\.|opaque-test-token' "${events}"; then exit 1; fi ;;
         locked)
             exec 7<"${XRAY_AGENT_ETC_DIR}"
@@ -469,7 +569,8 @@ scenario() (
 )
 
 if [[ "$#" == 0 ]]; then
-    set -- broken wrong wildcard fresh issuefail valid rotate inactive force ca key san trust restart dns locked cache share remove cron separate \
+    set -- providers inventory reissue oldleaf oldchain losealt imported migrate retired txt missingwild \
+        broken wrong wildcard fresh issuefail valid rotate inactive force ca key san trust restart dns locked cache share remove cron separate \
         interrupted external hook link dual missing narrow manual invalidchain invalidhash foreignshare ocsp busy busyrenew panelacme dnslist \
         unclaimed partial split badrecord unownedvalid cronfail repeated pause pausefail pauserenew restorefail panelpause \
         mixedpause decline stillbusy cronbusy interrupt manualrelease switchdns renewdns renewalt nohttp changedmaster renewdnsfail

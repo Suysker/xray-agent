@@ -70,7 +70,7 @@
 - 共用主机上，识别到监听者不等于获得管理授权。临时验证和长期监听应分开决策：交互操作给出可行选项，停站需逐次同意、复检归属并核实恢复；无人值守任务不继承授权。恢复和卸载仍按文件归属处理。见 `tests/nginx_coexistence_test.sh` 的真实站点响应和 `tests/certificate_lifecycle_test.sh` 的中断、恢复及定时续签场景。
 - 问题模式：Xray `tls ping` 可能同时展示无 SNI 和带 SNI 的握手结果。读取第一段证书链、PQ 状态或 SAN 可能会验证错证书。
 - 维护规则：Reality 检查必须传入实际端口，只使用带 SNI 的成功握手判断证书链长度、后量子状态和允许域名。无 SNI 成功不能覆盖带 SNI 失败，见 `tests/reality_certificate_test.sh`。
-- 维护规则：acme.sh 续签会沿用保存的安装路径。同名和验证方式不能证明管理权，必须同时确认私钥和完整链属于同一对受管文件。先隔离导出目标，再验证候选与回滚；测试轮换必须保留换证前的客户端配置，否则会漏掉叶证书指纹失效。见 `tests/certificate_lifecycle_test.sh` 和 `tests/tls_default_benchmark.sh`。
+- 维护规则：acme.sh 续签会沿用保存的安装路径，手动 TXT 重签第二步也会调用续签。先确认私钥和完整链属于同一对受管文件并隔离导出目标。申请参数不证明返回的叶证书、随附 CA 公钥与域名范围，缓存恢复也须经过同一发布检查。轮换测试保留换证前的客户端配置才能发现指纹失效。见 `tests/certificate_lifecycle_test.sh` 的 `txt`、`oldchain`、`missingwild` 和 `tests/tls_default_benchmark.sh`。
 - 问题模式：有些站点能通过普通 TLS 1.3、证书域名和证书链检查，但实际 Reality 校验仍失败。例如目标触发 TLS 1.3 HelloRetryRequest 时，客户端可能收到真实证书并报错。
 - 维护规则：基础 Reality 检查和后量子增强检查要分开。基础检查优先使用 Xray 官方 `tls ping`，并用 `openssl s_client` 做轻量握手补充；后量子状态只以官方 `TLS Post-Quantum key exchange` 字段为准。不要在 `lib/tls.sh` 中生成临时 Reality 客户端或服务端配置。
 

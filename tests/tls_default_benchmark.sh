@@ -38,7 +38,9 @@ printf "Le_Domain='%s'\nLe_Webroot='dns_cf'\nLe_RealKeyPath='%s.key'\nLe_RealFul
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -subj /CN=LocalRoot -days 90 -out "${SSL_CERT_FILE}" -keyout ca.key
 for leaf in "${XRAY_AGENT_TLS_DIR}/${domain}" next; do
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    curve=prime256v1
+    if [[ "$leaf" == next ]]; then curve=secp384r1; fi
+    openssl req -new -newkey ec -pkeyopt "ec_paramgen_curve:$curve" -nodes \
         -subj "/CN=${domain}" -keyout "${leaf}.key" -out request.csr
     openssl x509 -req -in request.csr -CA "${SSL_CERT_FILE}" -CAkey ca.key -CAcreateserial \
         -extfile <(echo "subjectAltName=DNS:${domain}") -days 30 -out "${leaf}.crt"
