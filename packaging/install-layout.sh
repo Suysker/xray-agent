@@ -113,7 +113,8 @@ if [[ "$target_root" == /etc/xray-agent && ( -f "$unit" || -f "$hop_config" ) ]]
             echo "无法安全备份：$path" >&2
             exit 1
         fi
-        cp -p --parents -- "$path" "$snapshot/"
+        mkdir -p -- "$snapshot${path%/*}"
+        cp -p -- "$path" "$snapshot$path"
     done
 fi
 
